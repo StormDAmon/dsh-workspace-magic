@@ -1,0 +1,37 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Build output and caches
+dist/
+build/
+out/
+coverage/
+*.tsbuildinfo
+.cache/
+.vite/
+.parcel-cache/
+.eslintcache
+
+# Local environment and private data
+.env
+.env.*
+!.env.example
+*.local
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Plugin runtime data kept under $DSH_HOME
+workspace-magic/
+
+# Editor and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~

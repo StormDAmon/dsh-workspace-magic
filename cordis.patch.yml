@@ -1,0 +1,6 @@
+# Workspace Magic bundle patch: inserts the Host half, which owns group storage
+# and the owner-only `/api/workspace-magic` Fetch route. The browser half is
+# discovered from `dsh.client` and mounted by the web boot graph.
+- insert:
+    - id: workspace-magic
+      name: '@local/dsh-workspace-magic'

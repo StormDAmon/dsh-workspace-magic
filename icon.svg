@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36" role="img" aria-label="Workspace groups">
+  <defs>
+    <linearGradient id="wsm-folder" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#3f8ce0" />
+      <stop offset="1" stop-color="#2563b8" />
+    </linearGradient>
+    <mask id="wsm-cut">
+      <rect x="0" y="0" width="36" height="36" fill="#fff" />
+      <rect x="17" y="14" width="3" height="10" rx="1.5" fill="#000" />
+      <rect x="13.5" y="17.5" width="10" height="3" rx="1.5" fill="#000" />
+    </mask>
+  </defs>
+  <path
+    d="M6 10.5a2.5 2.5 0 0 1 2.5-2.5h5.2c.8 0 1.5.4 2 1l1.4 1.8h12.4a2.5 2.5 0 0 1 2.5 2.5v13a2.5 2.5 0 0 1-2.5 2.5H8.5A2.5 2.5 0 0 1 6 26.5z"
+    fill="url(#wsm-folder)"
+    mask="url(#wsm-cut)"
+  />
+  <path d="M6 15.2h24" stroke="#ffffff" stroke-opacity=".55" stroke-width="1.2" stroke-linecap="round" />
+</svg>
