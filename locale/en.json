@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Workspace groups",
-    "description": "A group level for sidebar sessions without replacing the shipped Workspace browser: move sessions in and out from their row menu, see a group badge on grouped rows, and give each group a starter prompt. The Workspace menu gains \"Topic groups\", switching to this plugin's Workspace → Groups → Sessions view; any shipped grouping mode switches back.",
+    "description": "A group level for sidebar sessions without replacing the shipped Workspace browser: move sessions in and out from their row menu, see a group badge on grouped rows, and give each group a starter prompt. View options → Group by gains \"Topic groups\", switching to this plugin's Workspace → Groups → Sessions view; any shipped grouping mode switches back.",
     "detail": "docs/DETAIL.md"
   }
 }

@@ -15,12 +15,13 @@
  * - **`sidebar.session.row.hover`**: the row's hover card names the group.
  * - **`shell.overlay`**: the shared dialog surface hosts the group dialogs
  *   (manage, prompt, rename, create, delete, move-in) and the notice toast.
- * - **`sidebar.workspaces` (shadowed)**: the shipped view menu's grouping
- *   section cannot gain rows, so a separate plugin menu in the region header
- *   offers "Topic grouping" alongside the shipped modes. Picking it mounts a
- *   priority-shadowing occupant on the same single slot that renders this
- *   plugin's own Workspace → Groups → Sessions tree; picking any shipped
- *   mode withdraws it and the shipped browser returns untouched.
+ * - **`sidebar.workspaces` (shadowed)**: the shipped view-options menu's
+ *   grouping section is fixed, so the plugin adds "Topic grouping" as a
+ *   fourth grouping mode there (its shipped `Menu` constructor is extended
+ *   while active). Picking it mounts a priority-shadowing occupant on the
+ *   same single slot that renders this plugin's own Workspace → Groups →
+ *   Sessions tree; picking any shipped mode withdraws it and the shipped
+ *   browser returns untouched.
  *
  * Storage and Host transport are unchanged: groups live in
  * `$DSH_HOME/workspace-magic/groups.json` behind the owner-only
@@ -37,6 +38,7 @@ window.__ModuleLoader__.load({
       useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore,
     } = React
     const h = React.createElement
+    const primitives = require('@deepseek-ai/dsh-client-ui-primitives')
     const {
       Button,
       HoverCard,
@@ -46,12 +48,14 @@ window.__ModuleLoader__.load({
       IconLayersOutlineRegular, IconListPenOutlineRegular, IconNewChatOutlineRegular,
       IconPlusOutlineRegular, IconTrashOutlineRegular,
       Menu, Modal, StateDot, Toast, Tooltip, relativeTime,
-    } = require('@deepseek-ai/dsh-client-ui-primitives')
+    } = primitives
 
     /** Dictionary namespace owned by this plugin. */
     const NS = 'workspaceMagic'
     /** Host route serving group operations. */
     const ROUTE = 'api/workspace-magic'
+    /** Browser-local flag that keeps the "Topic grouping" choice across reloads. */
+    const VIEW_MODE_KEY = 'workspaceMagic.viewMode'
     /** How many times a 404 is retried before it means "no group endpoint". */
     const ROUTE_RETRIES = 4
     /** Backoff between those retries, in milliseconds. */
@@ -1070,12 +1074,6 @@ window.__ModuleLoader__.load({
           observe: menuSources,
           resolve: ({ workspaceId }) => [
             {
-              id: 'topic-grouping',
-              label: t('view.topic'),
-              icon: { key: 'workspace-magic.topic' },
-              run: () => { modeStore.set('topic') },
-            },
-            {
               id: 'new-group',
               label: t('newGroup'),
               icon: { key: 'workspace-magic.new-group' },
@@ -1169,7 +1167,6 @@ window.__ModuleLoader__.load({
           for (const [key, Icon] of Object.entries({
             'workspace-magic.new-group': IconFolderOpenRegular,
             'workspace-magic.group': IconLayersOutlineRegular,
-            'workspace-magic.topic': IconLayersOutlineRegular,
             'workspace-magic.add-session': IconPlusOutlineRegular,
             'workspace-magic.prompt': IconEditOutlineRegular,
             'workspace-magic.rename': IconListPenOutlineRegular,
@@ -1210,7 +1207,103 @@ window.__ModuleLoader__.load({
          * shipped menu's list is fixed. `topic` is this plugin's own mode;
          * every other value is the shipped browser's own and renders it.
          */
-        const modeStore = createStore('workspace')
+        const readMode = () => {
+          try {
+            return localStorage.getItem(VIEW_MODE_KEY) === 'topic' ? 'topic' : 'workspace'
+          } catch {
+            return 'workspace'
+          }
+        }
+        const modeStore = createStore(readMode())
+        /** Switch grouping mode and remember a plugin mode across reloads. */
+        const setMode = (mode) => {
+          modeStore.set(mode)
+          try {
+            if (mode === 'topic') localStorage.setItem(VIEW_MODE_KEY, 'topic')
+            else localStorage.removeItem(VIEW_MODE_KEY)
+          } catch {
+            // Storage can be unavailable (private mode); the mode still applies
+            // for this page load.
+          }
+        }
+
+        /**
+         * Add "Topic grouping" to the shipped view-options menu's grouping
+         * section. That menu is a data-driven `Menu` rendered by the shipped
+         * browser with a fixed grouping list and no extension seat, so the
+         * shared `Menu` primitive is wrapped for as long as this plugin is
+         * active: only the view-options menu (the one that carries the
+         * shipped "Group by" heading) gains the extra row; every other menu
+         * and every other shipped grouping row renders unchanged.
+         */
+        const installTopicGroupingMenu = () => {
+          // The shipped browser requires `.../primitives/client`; this plugin
+          // requires the bare package. Both names normally resolve to one
+          // module record, but a providing table can keep two export objects,
+          // so patch every reachable one and restore each on unload.
+          const targets = [primitives]
+          try {
+            const clientPrimitives = require('@deepseek-ai/dsh-client-ui-primitives/client')
+            if (clientPrimitives && typeof clientPrimitives === 'object'
+              && !targets.includes(clientPrimitives)) targets.push(clientPrimitives)
+          } catch {
+            // Only the bare export is reachable in this composition.
+          }
+          const restores = []
+          for (const target of targets) {
+            const previous = target.Menu
+            if (typeof previous !== 'function') continue
+            // A hot-reloaded copy of this wrapper still carries the base Menu:
+            // wrap that base again instead of stacking wrappers and stale closures.
+            const original = typeof previous.__workspaceMagicBase === 'function'
+              ? previous.__workspaceMagicBase
+              : previous
+            const PatchedMenu = (props) => {
+              const items = Array.isArray(props.items) ? props.items : []
+              const isViewOptions = items.some(entry => entry.id === 'group-by')
+                && items.some(entry => entry.id === 'workspace-tree')
+                && items.some(entry => entry.id === 'flat')
+              if (!isViewOptions || items.some(entry => entry.id === 'topic')) {
+                return h(original, props)
+              }
+              const topic = {
+                id: 'topic',
+                label: t('view.topic'),
+                icon: h(IconLayersOutlineRegular, {}),
+              }
+              const flatIndex = items.findIndex(entry => entry.id === 'flat')
+              const nextItems = [...items.slice(0, flatIndex + 1), topic, ...items.slice(flatIndex + 1)]
+              const select = (id) => {
+                if (id === 'topic') setMode('topic')
+                props.onSelect?.(id)
+              }
+              return h(original, {
+                ...props,
+                items: nextItems,
+                onSelect: select,
+              })
+            }
+            PatchedMenu.__workspaceMagicBase = original
+            try {
+              target.Menu = PatchedMenu
+            } catch {
+              continue
+            }
+            if (target.Menu === PatchedMenu) {
+              restores.push(() => {
+                try {
+                  if (target.Menu === PatchedMenu) target.Menu = original
+                } catch {
+                  // A later reload of the primitives module already reset the export.
+                }
+              })
+            }
+          }
+          return () => {
+            for (const restore of restores) restore()
+          }
+        }
+        ctx.effect(installTopicGroupingMenu, 'workspace-magic: view-options grouping item')
 
         /** Component rendering the region in topic mode. */
         function TopicViewEntry(standard) {
@@ -1232,7 +1325,7 @@ window.__ModuleLoader__.load({
               startSessionInGroup,
               openDialog,
             },
-            onModePick: (mode) => { modeStore.set(mode) },
+            onModePick: (mode) => { setMode(mode) },
             t,
           })
         }
