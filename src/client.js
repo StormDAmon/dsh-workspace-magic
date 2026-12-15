@@ -1,33 +1,46 @@
 /**
  * Browser half of `@local/dsh-workspace-magic` — composition A.
  *
- * Adds a **group level to sessions without replacing the shipped Workspace
- * browser**. The shipped tree draws Workspace → Sessions and offers no seat
- * between them, so this plugin works through the seams the shipped browser
- * already declares:
+ * Adds **nested group levels to sessions without replacing the shipped
+ * Workspace browser**. The shipped tree draws Workspace → Sessions and offers
+ * no seat between them, so this plugin works through the seams the shipped
+ * browser already declares:
  *
- * - **Context menus** (`ctx.contextMenus`): the Workspace menu gains
- *   "New group" and "Manage groups"; a Session menu gains "Remove from
- *   group", "Move to group", and "New group and move in…". Menus are
- *   data-driven contributions, so they render inside the shipped popup.
- * - **`sidebar.session.row.trailing`**: a grouped Session row carries a small
- *   group glyph after its time label.
- * - **`sidebar.session.row.hover`**: the row's hover card names the group.
- * - **`shell.overlay`**: the shared dialog surface hosts the group dialogs
- *   (manage, prompt, rename, create, delete, move-in) and the notice toast.
- * - **`sidebar.workspaces` (shadowed)**: the shipped view-options menu's
- *   grouping section is fixed, so the plugin adds "Topic grouping" as a
- *   fourth grouping mode there (its shipped `Menu` constructor is extended
- *   while active). Picking it mounts a priority-shadowing occupant on the
- *   same single slot that renders this plugin's own Workspace → Groups →
- *   Sessions tree; picking any shipped mode withdraws it and the shipped
- *   browser returns untouched.
+ * - **Context menus** (`ctx.contextMenus`): the Session menu's "Remove from
+ *   group" and "New group and move in…" rows and the
+ *   Workspace menu's "New group" row all belong to the topic-grouping view
+ *   alone and resolve to nothing in the shipped grouping modes, so the
+ *   shipped right-click menus stay exactly as shipped. Menus are data-driven
+ *   contributions, so they render inside the shipped popup.
+ * - **`shell.overlay`**: the shared dialog surface hosts the group create
+ *   dialog, the notice toast, and the
+ *   topic-list host.
+ * - **Topic workspace row**: inside the topic view the Workspace header row
+ *   is rebuilt on the shipped row affordances — the folder-to-triangle hover
+ *   swap, a hover-revealed New Session button with its shortcut hint, the
+ *   shared ellipsis menu button plus right-click on the shipped Workspace
+ *   menu target, and the shipped hover card (name, path, creation time,
+ *   copy).
+ * - **View options menu**: the shipped grouping rows cannot gain a fourth
+ *   mode, so the shared `Menu` primitive is wrapped while active and the
+ *   group-by section gains "Topic groups". The shipped section header, search
+ *   and add-workspace controls stay mounted and untouched; in topic mode this
+ *   plugin portals its Workspace → Groups → Subgroups → Sessions tree into the
+ *   shipped list seat and hides only that seat's native body; sessions no
+ *   group claims are listed directly at the workspace's outer level.
+ *   Picking any shipped grouping row restores the native body with no reload.
+ *
+ * Groups nest: each record may name a parent, so a Workspace holds a forest of
+ * group trees, at most eight levels deep. Starting a Session from a group
+ * keeps **every** level's starter prompt — ancestors first, then the group
+ * itself, in root-to-group order — injected as hidden context for the model
+ * (never shown in the composer or transcript), and the Session joins only the
+ * leaf group.
  *
  * Storage and Host transport are unchanged: groups live in
  * `$DSH_HOME/workspace-magic/groups.json` behind the owner-only
  * `/api/workspace-magic` Fetch route. Unloading the plugin withdraws the menu
- * rows, badges, hover sections, dialogs, and the shadow view; the shipped
- * browser returns.
+ * rows, dialogs, and the topic host; the shipped browser returns.
  */
 
 window.__ModuleLoader__.load({
@@ -39,173 +52,291 @@ window.__ModuleLoader__.load({
     } = React
     const h = React.createElement
     const primitives = require('@deepseek-ai/dsh-client-ui-primitives')
+    // react-dom lives in the host's shared module map (the same place
+    // dsh-remote reaches it); without it the topic view cannot replace the
+    // list area, so the host falls back to the shipped "By workspace" view.
+    const ReactDOM = (() => { try { return require('react-dom') } catch { return null } })()
     const {
       Button,
       HoverCard,
       IconChevronDownOutlineRegular,
       IconChevronRightOutlineRegular,
-      IconCloseOutlineRegular, IconEditOutlineRegular, IconEllipsisOutlineRegular, IconFolderOpenRegular,
-      IconLayersOutlineRegular, IconListPenOutlineRegular, IconNewChatOutlineRegular,
-      IconPlusOutlineRegular, IconTrashOutlineRegular,
-      Menu, Modal, StateDot, Toast, Tooltip, relativeTime,
+      IconCloseOutlineRegular,
+      IconEditOutlineRegular,
+      IconEllipsisOutlineRegular, IconFolderOpenRegular,
+      IconLayersOutlineRegular,
+      IconNewChatOutlineRegular,
+      IconPlayOutlineRegular, IconSettingsOutlineRegular,
+      IconPlusOutlineRegular, IconTriangleRightFillRegular,
+      IconTrashOutlineRegular,
+      Modal, StateDot, Toast, Tooltip, relativeTime,
     } = primitives
 
     /** Dictionary namespace owned by this plugin. */
     const NS = 'workspaceMagic'
     /** Host route serving group operations. */
     const ROUTE = 'api/workspace-magic'
-    /** Browser-local flag that keeps the "Topic grouping" choice across reloads. */
+    /**
+     * The DSH release this build was adapted against. The Host reports the
+     * running release on every group response; while it differs, the plugin
+     * still loads (the version gate is an open `>=` range) but its mounted
+     * surfaces may have moved, so one notice announces compatibility mode.
+     * Update this constant as part of every adaptation pass.
+     */
+    const ADAPTED_DSH_VERSION = '0.3.0-rc.2'
+    /**
+     * Browser-local flag remembering an explicit grouping choice across reloads.
+     * An absent flag means the topic grouping view: it is the default after
+     * installing the plugin, and only an explicit switch to a shipped grouping
+     * mode stores `workspace`.
+     */
     const VIEW_MODE_KEY = 'workspaceMagic.viewMode'
+    /** Drag data type for a Session row dragged between groups inside the topic view. */
+    const SESSION_GROUP_DRAG_TYPE = 'application/x-dsh-workspace-magic-session'
     /** How many times a 404 is retried before it means "no group endpoint". */
     const ROUTE_RETRIES = 4
     /** Backoff between those retries, in milliseconds. */
     const ROUTE_RETRY_DELAYS = [150, 400, 900, 1800]
+    /** Session rows visible per group before any row raises its watermark. */
+    const TOPIC_SESSION_WATERMARK_BASE = 5
+    /** Extra Session rows each "Show more" reveals. */
+    const TOPIC_SESSION_WATERMARK_STEP = 10
 
     const zh = {
       'error.load': '读取分组失败',
       'error.routeMissing': '宿主没有注册分组接口，分组暂不可用',
       'newGroup': '新增分组',
-      'newSession': '新建会话',
-      'editPrompt': '修改分组提示词',
-      'rename': '重命名分组',
-      'delete': '删除分组',
-      'addSession': '移入会话',
       'removeSession': '移出分组',
-      'moveSession': '移入分组',
       'newGroupForSession': '新增分组并移入…',
-      'manage.menu': '分组管理…',
-      'manage.title': '分组管理',
-      'manage.empty': '这个工作区还没有分组。',
-      'hover.group': '分组：{name}',
-      'prompt.title': '修改分组提示词',
-      'prompt.description': '在这个分组里新建会话时，这段文字会预先填入输入框；发送前仍可修改。',
-      'prompt.label': '分组提示词',
-      'prompt.placeholder': '例如：请聚焦在XX模块开展工作。',
-      'prompt.saveHint': '留空表示这个分组新建会话时不带前置提示词。',
-      'rename.title': '重命名分组',
+      'groupMenu.newSubgroup': '新增分组',
+      'groupMenu.edit': '修改',
+      'groupMenu.delete': '删除分组',
+      'execMenu.new': '新增执行',
+      'execMenu.manage': '管理执行',
+      'execMenu.run': '执行',
+      'execMenu.empty': '还没有执行',
+      'execMenu.groupHeader': '分组「{name}」的执行',
+      'execMenu.workspaceHeader': '工作区「{name}」的执行',
+      'exec.name': '名称',
+      'exec.command': '指令',
+      'exec.command.placeholder': '填写 shell 指令（Windows 可填 bat 指令），例如：npm run build',
+      'exec.cwd': '运行目录',
+      'exec.cwd.placeholder': '输入目录路径，或点击浏览选择',
+      'exec.browse': '浏览',
+      'exec.mode': '运行方式',
+      'exec.mode.terminal': '侧边栏终端运行',
+      'exec.mode.background': '后台运行',
+      'exec.mode.backgroundHint': '后台运行会在服务器上启动进程；运行完成时会弹出一条悬浮通知。',
+      'exec.create.title': '新增执行',
+      'exec.edit.title': '修改执行',
+      'exec.manage.title': '管理执行',
+      'exec.delete.title': '删除执行',
+      'exec.delete.description': '只删除这条执行配置，正在运行的任务不受影响。',
+      'exec.add': '新增执行',
+      'exec.save': '保存',
+      'exec.delete': '删除',
+      'exec.edit': '修改',
+      'exec.run': '执行',
+      'exec.empty': '还没有执行，点击「新增执行」创建一条。',
+      'exec.created': '已新增执行「{name}」',
+      'exec.edited': '已保存执行「{name}」',
+      'exec.deleted': '已删除执行「{name}」',
+      'exec.started': '已在侧边栏终端运行「{name}」',
+      'exec.running': '后台执行「{name}」已开始运行',
+      'exec.done.ok': '后台执行「{name}」已完成',
+      'exec.done.failedCode': '后台执行「{name}」失败（退出码 {code}）',
+      'exec.done.failedSignal': '后台执行「{name}」失败（信号 {signal}）',
+      'exec.done.failed': '后台执行「{name}」失败{detail}',
+      'exec.error': '执行失败',
+      'exec.error.browse': '选择目录失败',
+      'exec.error.noSession': '请先打开一个会话，再在侧边栏终端运行',
+      'exec.error.noTerminal': '当前环境没有可用的侧边栏终端',
+      'exec.error.terminalTab': '未能打开侧边栏终端',
+      'exec.error.terminalTimeout': '侧边栏终端启动超时，请重试',
+      'exec.browse.title': '选择运行目录',
+      'exec.browse.up': '上一级',
+      'exec.browse.pick': '选择当前目录',
+      'exec.browse.loading': '正在读取目录…',
+      'exec.browse.empty': '这个目录下没有子目录',
+      'exec.browse.error': '读取目录失败：{message}',
       'name.label': '分组名称',
       'create.title': '新增分组',
-      'delete.title': '删除分组',
-      'delete.description': '只删除这个分组，组里的会话变成未分组；会话本身和工作区目录都不会被删除。',
-      'assign.title': '移入会话',
-      'assign.description': '选择这个工作区里的会话加入当前分组。',
-      'assign.empty': '这个工作区里没有可加入的会话。',
+      'create.subgroup.title': '新增分组',
+      'create.prompt': '分组提示词',
+      'create.prompt.placeholder': '例如：请聚焦在XX模块开展工作。',
+      'create.prompt.saveHint': '留空表示这个分组新建会话时不带前置提示词。提示词不会显示在输入框里，只随会话发给模型。',
       'cancel': '取消',
-      'save': '保存',
       'create': '新增',
-      'delete.confirm': '删除',
       'close': '关闭',
       'error.save': '保存失败',
       'error.create': '新建会话失败',
       'error.group': '会话已创建，但加入分组失败',
-      'error.promptSkipped': '会话已创建，但输入框不可用，提示词没有填入',
-      'error.duplicate': '这个工作区里已有同名分组',
+      'error.topicCrashed': '课题分组视图出错，已切换到「按工作区」视图',
+      'notice.topicRail': '侧栏当前处于折叠状态，展开侧栏后才能显示课题分组',
+      'notice.topicNoSeat': '没有找到可替换的会话列表区域，已切换到「按工作区」视图',
+      'notice.topicFallback': '课题分组视图无法显示，已切换到「按工作区」视图',
+      'error.duplicate': '同一层级里已有同名分组',
+      'error.tooDeep': '分组最多嵌套 8 层',
+      'error.invalidParent': '上级分组无效（不能是自身或自己的子分组）',
       'error.name': '名称不能为空',
       'notice.created': '已新增分组「{name}」',
-      'notice.deleted': '已删除分组「{name}」',
-      'notice.promptSaved': '已保存「{name}」的提示词',
       'notice.moved': '已把会话移入「{name}」',
       'notice.removed': '已把会话移出「{name}」',
-      'notice.newSession': '已在「{name}」新建会话',
-      'view.menu': '视图分组',
+      'notice.ungrouped': '已把会话移出分组',
+      'notice.edited': '已保存「{name}」的修改',
+      'notice.deleted': '已删除分组「{name}」',
+      'edit.title': '修改分组',
+      'prompt.label': '分组提示词',
+      'delete.title': '删除分组',
+      'delete.description': '只删除这个分组，组里的会话变成未分组，子分组上移一层；会话本身和工作区目录都不会被删除。',
+      'delete.confirm': '删除',
+      'save': '保存',
+      'notice.compatMode': 'DeepSeek Harness 已更新到 {version}，本插件以兼容模式运行，功能可能不完整；请通知开发者尽快适配。',
       'view.topic': '课题分组',
-      'view.topic.hint': '按插件分组显示会话；工作区仍是第一层',
-      'view.workspace': '按工作区',
-      'view.workspaceTree': '按工作区树',
-      'view.flat': '单列表',
-      'view.newGroup': '新增分组',
-      'view.manage': '分组管理…',
-      'view.ungrouped': '未分组',
-      'view.empty': '这个工作区还没有会话。',
-      'view.groupEmpty': '分组里还没有会话。',
-      'topic.title': '课题分组',
-      'topic.newSession': '在此工作区新建会话',
       'topic.groupNew': '在「{name}」里新建会话',
       'topic.status.running': '运行中',
       'topic.status.unread': '未读',
       'topic.status.failed': '失败',
       'topic.status.pending': '等待确认',
-      'topic.status.idle': '空闲',
-      'topic.row.pinned': '已置顶',
       'topic.row.archived': '已归档',
+      'topic.archivedHint': '已归档会话暂时无法打开，取消归档后才能查看',
+      'topic.newSession': '新会话',
+      'topic.newSessionAria': '在「{name}」中新建会话',
+      'topic.menuAria': '工作区「{name}」的操作',
+      'topic.sessionMenuAria': '会话「{name}」的操作',
       'topic.copy': '复制',
       'topic.copied': '已复制',
+      'topic.sessions.expand': '展开其余 {n} 个会话',
+      'topic.sessions.collapse': '收起',
+      'hover.created': '创建于 {time}',
+      'date.ymd': '{y}年{m}月{d}日',
+      'time.now': '刚刚',
+      'time.minutes': '{n}分钟',
+      'time.hours': '{n}小时',
+      'time.days': '{n}天',
+      'time.months': '{n}个月',
+      'time.years': '{n}年',
     }
 
     const en = {
       'error.load': 'Could not read groups',
       'error.routeMissing': 'The Host did not register the group endpoint, so groups are unavailable',
       'newGroup': 'New group',
-      'newSession': 'New session',
-      'editPrompt': 'Edit group prompt',
-      'rename': 'Rename group',
-      'delete': 'Delete group',
-      'addSession': 'Move session in',
       'removeSession': 'Remove from group',
-      'moveSession': 'Move to group',
       'newGroupForSession': 'New group and move in…',
-      'manage.menu': 'Manage groups…',
-      'manage.title': 'Manage groups',
-      'manage.empty': 'This Workspace has no group yet.',
-      'hover.group': 'Group: {name}',
-      'prompt.title': 'Edit group prompt',
-      'prompt.description': 'A session started in this group opens with this text already in the composer; it stays editable before sending.',
-      'prompt.label': 'Group prompt',
-      'prompt.placeholder': 'For example: focus your work on the XX module.',
-      'prompt.saveHint': "Leave it empty to start this group's new sessions without a prompt.",
-      'rename.title': 'Rename group',
+      'groupMenu.newSubgroup': 'New subgroup',
+      'groupMenu.edit': 'Edit',
+      'groupMenu.delete': 'Delete group',
+      'execMenu.new': 'New execution',
+      'execMenu.manage': 'Manage executions',
+      'execMenu.run': 'Run',
+      'execMenu.empty': 'No executions yet',
+      'execMenu.groupHeader': 'Executions in group "{name}"',
+      'execMenu.workspaceHeader': 'Executions in workspace "{name}"',
+      'exec.name': 'Name',
+      'exec.command': 'Command',
+      'exec.command.placeholder': 'A shell command (or a bat command on Windows), for example: npm run build',
+      'exec.cwd': 'Working directory',
+      'exec.cwd.placeholder': 'Enter a directory path, or browse to choose one',
+      'exec.browse': 'Browse',
+      'exec.mode': 'Run mode',
+      'exec.mode.terminal': 'In the sidebar terminal',
+      'exec.mode.background': 'In the background',
+      'exec.mode.backgroundHint': 'Background runs start on the server; a toast notifies you when the run finishes.',
+      'exec.create.title': 'New execution',
+      'exec.edit.title': 'Edit execution',
+      'exec.manage.title': 'Manage executions',
+      'exec.delete.title': 'Delete execution',
+      'exec.delete.description': 'Only this execution configuration is removed; a running task is not affected.',
+      'exec.add': 'New execution',
+      'exec.save': 'Save',
+      'exec.delete': 'Delete',
+      'exec.edit': 'Edit',
+      'exec.run': 'Run',
+      'exec.empty': 'No executions yet. Click "New execution" to create one.',
+      'exec.created': 'Execution "{name}" created',
+      'exec.edited': 'Execution "{name}" saved',
+      'exec.deleted': 'Execution "{name}" deleted',
+      'exec.started': 'Running "{name}" in the sidebar terminal',
+      'exec.running': 'Background execution "{name}" started',
+      'exec.done.ok': 'Background execution "{name}" finished',
+      'exec.done.failedCode': 'Background execution "{name}" failed (exit code {code})',
+      'exec.done.failedSignal': 'Background execution "{name}" failed (signal {signal})',
+      'exec.done.failed': 'Background execution "{name}" failed{detail}',
+      'exec.error': 'Execution failed',
+      'exec.error.browse': 'Could not choose a directory',
+      'exec.error.noSession': 'Open a session first, then run in the sidebar terminal',
+      'exec.error.noTerminal': 'The sidebar terminal is unavailable in this environment',
+      'exec.error.terminalTab': 'Could not open the sidebar terminal',
+      'exec.error.terminalTimeout': 'The sidebar terminal did not start in time; please retry',
+      'exec.browse.title': 'Choose working directory',
+      'exec.browse.up': 'Up one level',
+      'exec.browse.pick': 'Use this directory',
+      'exec.browse.loading': 'Reading directory…',
+      'exec.browse.empty': 'No subdirectories here',
+      'exec.browse.error': 'Could not read the directory: {message}',
       'name.label': 'Group name',
       'create.title': 'New group',
-      'delete.title': 'Delete group',
-      'delete.description': 'Only the group is removed; its sessions become ungrouped. The sessions themselves and the Workspace directory stay as they are.',
-      'assign.title': 'Move session in',
-      'assign.description': 'Pick a session of this Workspace to add to the group.',
-      'assign.empty': 'This Workspace has no session to add.',
+      'create.subgroup.title': 'New subgroup',
+      'create.prompt': 'Group prompt',
+      'create.prompt.placeholder': 'For example: focus your work on the XX module.',
+      'create.prompt.saveHint': "Leave it empty to start this group's new sessions without a prompt. The prompt never appears in the composer; it is only sent to the model with the session.",
       'cancel': 'Cancel',
-      'save': 'Save',
       'create': 'Create',
-      'delete.confirm': 'Delete',
       'close': 'Close',
       'error.save': 'Could not save',
       'error.create': 'Could not start the session',
       'error.group': 'The session started, but adding it to the group failed',
-      'error.promptSkipped': 'The session started, but the composer was unavailable so the prompt was not filled in',
-      'error.duplicate': 'This Workspace already has a group with that name',
+      'error.topicCrashed': 'The topic groups view hit an error and switched to the WorkSpace view',
+      'notice.topicRail': 'The sidebar is collapsed; widen it to see topic groups',
+      'notice.topicNoSeat': 'No session list area was found to replace; switched to the WorkSpace view',
+      'notice.topicFallback': 'The topic groups view could not be shown; switched to the WorkSpace view',
+      'error.duplicate': 'A group with that name already exists at this level',
+      'error.tooDeep': 'Groups nest at most 8 levels deep',
+      'error.invalidParent': 'Invalid parent group (it cannot be the group itself or one of its descendants)',
       'error.name': 'A name is required',
       'notice.created': 'Group "{name}" added',
-      'notice.deleted': 'Group "{name}" deleted',
-      'notice.promptSaved': 'Prompt saved for "{name}"',
       'notice.moved': 'Session moved into "{name}"',
       'notice.removed': 'Session removed from "{name}"',
-      'notice.newSession': 'New session started in "{name}"',
-      'view.menu': 'Grouping',
+      'notice.ungrouped': 'Session removed from its group',
+      'notice.edited': 'Changes saved for "{name}"',
+      'notice.deleted': 'Group "{name}" deleted',
+      'edit.title': 'Edit group',
+      'prompt.label': 'Group prompt',
+      'delete.title': 'Delete group',
+      'delete.description': 'Only the group is removed; its sessions become ungrouped and its subgroups move up one level. The sessions themselves and the Workspace directory stay as they are.',
+      'delete.confirm': 'Delete',
+      'save': 'Save',
+      'notice.compatMode': 'DeepSeek Harness has updated to {version}; this plugin runs in compatibility mode and may be incomplete. Please ask the developer to adapt it.',
       'view.topic': 'Topic groups',
-      'view.topic.hint': 'Show sessions by plugin groups; Workspaces stay the first level',
-      'view.workspace': 'By workspace',
-      'view.workspaceTree': 'Workspace tree',
-      'view.flat': 'One list',
-      'view.newGroup': 'New group',
-      'view.manage': 'Manage groups…',
-      'view.ungrouped': 'Ungrouped',
-      'view.empty': 'This Workspace has no session yet.',
-      'view.groupEmpty': 'This group has no session yet.',
-      'topic.title': 'Topic groups',
-      'topic.newSession': 'New session in this workspace',
       'topic.groupNew': 'New session in "{name}"',
       'topic.status.running': 'Running',
       'topic.status.unread': 'Unread',
       'topic.status.failed': 'Failed',
       'topic.status.pending': 'Waiting for you',
-      'topic.status.idle': 'Idle',
-      'topic.row.pinned': 'Pinned',
       'topic.row.archived': 'Archived',
+      'topic.archivedHint': 'Archived sessions cannot be opened. Unarchive it to view.',
+      'topic.newSession': 'New session',
+      'topic.newSessionAria': 'New session in {name}',
+      'topic.menuAria': 'Workspace actions for {name}',
+      'topic.sessionMenuAria': 'Session actions for {name}',
       'topic.copy': 'Copy',
       'topic.copied': 'Copied',
+      'topic.sessions.expand': 'Show {n} more sessions',
+      'topic.sessions.collapse': 'Show less',
+      'hover.created': 'Created {time}',
+      'date.ymd': '{y}-{m}-{d}',
+      'time.now': 'now',
+      'time.minutes': '{n}min',
+      'time.hours': '{n}h',
+      'time.days': '{n}d',
+      'time.months': '{n}mo',
+      'time.years': '{n}y',
     }
 
     /**
-     * Plugin stylesheet. Only the dialogs, the row badge, and the hover
-     * section need rules; colors come from the `--dsw-alias-*` theme tokens.
+     * Plugin stylesheet. Only the dialogs and the topic view need rules;
+     * colors come from the `--dsw-alias-*` theme tokens.
      */
     const STYLES = `
 /* The shared dialog card is 380px wide and clips its body, so widen it and
@@ -225,48 +356,123 @@ window.__ModuleLoader__.load({
 .wsm-input:focus,.wsm-textarea:focus{border-color:var(--dsw-alias-state-business-primary);box-shadow:inset 0 0 0 0.5px var(--dsw-alias-state-business-primary)}
 .wsm-input[aria-invalid='true'],.wsm-textarea[aria-invalid='true']{border-color:var(--dsw-alias-state-error-primary);box-shadow:none}
 @media (pointer:coarse){.wsm-input,.wsm-textarea{font-size:16px}}
+.wsm-mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13px}
+.wsm-select{box-sizing:border-box;width:100%;height:40px;padding:0 10px;border:0.5px solid var(--dsw-alias-border-l4);border-radius:var(--dsw-radius-lg);outline:none;background:transparent;color:var(--dsw-alias-label-primary);font:inherit;font-size:14px;cursor:pointer}
+.wsm-select:focus{border-color:var(--dsw-alias-state-business-primary);box-shadow:inset 0 0 0 0.5px var(--dsw-alias-state-business-primary)}
+.wsm-cwdRow{display:flex;align-items:center;gap:8px;min-width:0}
+.wsm-cwdRow .wsm-input{flex:1 1 auto;min-width:0}
+/* The input's width:100% basis makes the row overfull; without flex:none the
+   shared Button shrinks narrower than its label and the text wraps and clips. */
+.wsm-cwdBrowse{flex:none;white-space:nowrap}
+.wsm-break{overflow-wrap:anywhere;word-break:break-all}
+.wsm-manageDialog.wsm-manageDialog{width:min(640px,100%)}
+.wsm-execRow{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:10px;border-bottom:0.5px solid var(--dsw-alias-border-l3)}
+.wsm-execRow:last-child{border-bottom:0}
+.wsm-execMain{display:flex;flex-direction:column;gap:3px;min-width:0;flex:1 1 auto}
+.wsm-execName{font-size:14px;line-height:20px;color:var(--dsw-alias-label-primary);font-weight:500;overflow-wrap:anywhere}
+.wsm-execMeta{display:flex;align-items:center;gap:6px;min-width:0;font-size:12px;line-height:16px;color:var(--dsw-alias-label-tertiary)}
+.wsm-execBadge{flex:none;padding:0 6px;border-radius:999px;background:var(--dsw-alias-interactive-bg-hover);font-size:11px;line-height:18px;color:var(--dsw-alias-label-secondary)}
+.wsm-execCwd{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.wsm-execCommand{font-size:12px;line-height:16px;color:var(--dsw-alias-label-secondary);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.wsm-execActions{flex:none;display:flex;align-items:center;gap:2px}
+.wsm-dirList{max-height:240px;overflow-y:auto}
 .wsm-confirmName{font-size:14px;line-height:22px;color:var(--dsw-alias-label-primary);overflow-wrap:anywhere}
 .wsm-pickRow{display:flex;align-items:center;gap:8px;min-height:32px;padding:0 8px;border:0;border-radius:var(--dsw-radius-sm);background:transparent;color:var(--dsw-alias-label-primary);text-align:left;font:inherit;font-size:13px;line-height:20px;cursor:pointer}
 @media (hover:hover){.wsm-pickRow:hover{background:var(--dsw-alias-interactive-bg-hover)}}
 .wsm-pickTitle{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .wsm-pickList{display:flex;flex-direction:column;gap:2px;border:0.5px solid var(--dsw-alias-border-l2);border-radius:var(--dsw-radius-md);padding:4px}
-/* Group management list inside the manage dialog. */
-.wsm-manageList{display:flex;flex-direction:column;gap:2px;border:0.5px solid var(--dsw-alias-border-l2);border-radius:var(--dsw-radius-md);padding:4px}
-.wsm-manageRow{display:flex;flex-direction:column;gap:4px;padding:6px 8px;border-radius:var(--dsw-radius-sm)}
-.wsm-manageTitle{display:flex;align-items:center;gap:6px;min-width:0;font-size:13px;line-height:20px;color:var(--dsw-alias-label-primary)}
-.wsm-manageName{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.wsm-manageCount{flex:none;font-size:12px;line-height:20px;color:var(--dsw-alias-label-tertiary)}
-.wsm-manageActions{display:flex;flex-wrap:wrap;gap:4px}
-.wsm-manageAction{border:none;border-radius:var(--dsw-radius-sm);background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;font-size:12px;line-height:18px;padding:2px 8px;cursor:pointer}
-@media (hover:hover){.wsm-manageAction:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}}
-.wsm-manageAction.wsm-danger{color:var(--dsw-alias-state-error-primary)}
-/* The trailing group glyph on a grouped Session row, and the hover-card line. */
-.wsm-trailingBadge{flex:none;display:inline-flex;align-items:center;margin-inline-start:2px;color:var(--dsw-alias-label-tertiary)}
-.wsm-hoverMeta{display:flex;align-items:center;gap:6px;font-size:12px;line-height:18px;color:var(--dsw-alias-hovercard-label-tertiary)}
-/* Topic grouping view: the shadow occupant's own tree. Row metrics follow
-   the shipped sidebar rows (32px rows, 16px leading cell) so the two views
-   feel like one surface. */
-.wsm-topicRoot{display:flex;flex-direction:column;min-height:0;flex:1;color:var(--dsw-alias-label-primary);font-size:13px}
-.wsm-topicScroller{flex:1 1 auto;min-height:0;overflow-y:auto;overscroll-behavior:contain;padding:0 8px 12px}
-.wsm-topicHeader{display:flex;align-items:center;gap:4px;height:32px;padding:0 4px;margin-bottom:2px;flex:none}
-.wsm-topicHeaderTitle{font-size:12px;line-height:16px;color:var(--dsw-alias-label-tertiary);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+/* Per-level indents in the nested tree. */
+/* Topic grouping replaces only the shipped list body. The section header,
+   search control, view-options menu and add-workspace button stay mounted and
+   untouched; while the native search box is expanded its own results body
+   keeps the list seat so search remains usable. Row metrics follow the
+   shipped sidebar rows so the two views feel like one surface. */
+[data-wsm-topic-root='true']:has(> [data-sidebar-list-area] > .wsm-topicHost):not(:has([data-sidebar-workspace-header] input[tabindex='0'])) > [data-sidebar-list-area] > :not(.wsm-topicHost){display:none!important}
+[data-wsm-topic-root='true']:has([data-sidebar-workspace-header] input[tabindex='0']) > [data-sidebar-list-area] > .wsm-topicHost{display:none!important}
+.wsm-topicHost{display:block;padding:0 5px 16px}
+.wsm-topicRoot{display:block;color:var(--dsw-alias-label-primary);font-size:13px}
 .wsm-topicWorkspace{margin-top:10px}
 .wsm-topicWorkspace:first-child{margin-top:2px}
-.wsm-topicWorkspaceRow{display:flex;align-items:center;gap:6px;height:32px;padding:0 6px;border-radius:var(--dsw-radius-sm);cursor:pointer;color:var(--dsw-alias-label-secondary);user-select:none}
+.wsm-topicWorkspaceRow{display:flex;align-items:center;gap:6px;height:32px;padding:0 6px;border-radius:var(--dsw-radius-sm);cursor:pointer;color:var(--dsw-alias-label-primary);user-select:none}
 @media (hover:hover){.wsm-topicWorkspaceRow:hover{background:var(--dsw-alias-interactive-bg-hover)}}
-.wsm-topicWorkspaceRow[data-current='true']{color:var(--dsw-alias-label-primary)}
-.wsm-topicChevron{flex:none;display:inline-flex;width:16px;color:var(--dsw-alias-label-caption)}
+.wsm-topicWorkspaceRow.wsm-menuOpen{background:var(--dsw-alias-interactive-bg-hover)}
+.wsm-topicWorkspaceRow[data-drop-active='true']{background:var(--dsw-alias-interactive-bg-hover);box-shadow:inset 0 0 0 1px var(--dsw-alias-state-business-primary)}
+/* Workspace row: like the shipped rows the folder glyph swaps to the expand
+   triangle on hover, the action strip (ellipsis menu, New Session) appears on
+   hover, and an open row menu pins both. The triangle turns with the shipped
+   150ms ease. The arrow shares the folder's leading cell but stays hidden
+   until hover, so the row shows one icon at a time exactly like the shipped
+   workspace row. The row selector outranks the shared .wsm-topicSlot rule so
+   the arrow stays hidden until hover. */
+.wsm-topicChevron{flex:none;display:inline-flex;align-items:center;justify-content:center;width:16px;color:var(--dsw-alias-label-caption)}
+.wsm-topicFolder{color:var(--dsw-alias-label-tertiary)}
+.wsm-topicArrow{transition:transform 150ms var(--ds-ease-in-out)}
+.wsm-topicArrowOpen{transform:rotate(90deg)}
+.wsm-topicWorkspaceRow .wsm-topicChevron{display:none}
+.wsm-topicWorkspaceRow[data-current='true'] .wsm-topicFolder{color:var(--dsw-alias-state-business-primary)}
+.wsm-topicRowActions{flex:none;display:none;align-items:center;gap:12px;margin-left:1px}
+@media (hover:hover){
+  .wsm-topicWorkspaceRow:hover .wsm-topicChevron{display:inline-flex}
+  .wsm-topicWorkspaceRow:hover .wsm-topicFolder{display:none}
+  .wsm-topicWorkspaceRow:hover .wsm-topicRowActions,.wsm-topicWorkspaceRow.wsm-menuOpen .wsm-topicRowActions{display:inline-flex}
+}
+@media (hover:none){
+  .wsm-topicWorkspaceRow .wsm-topicRowActions{display:inline-flex}
+}
+/* The row ellipsis: the shipped context-menu row-button geometry (24px
+   target, -4px margins center the 14px glyph on a 16px footprint). */
+.wsm-menuBtn.wsm-menuBtn{margin:-4px}
+.wsm-menuBtn:focus-visible{outline-offset:-2px}
 .wsm-topicWorkspaceName{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500}
-.wsm-topicGroupRow{display:flex;align-items:center;gap:6px;height:30px;padding:0 6px 0 22px;border-radius:var(--dsw-radius-sm);cursor:pointer;color:var(--dsw-alias-label-secondary);user-select:none}
+.wsm-topicGroupRow{display:flex;align-items:center;gap:6px;height:30px;padding:0 6px 0 12px;border-radius:var(--dsw-radius-sm);cursor:pointer;color:var(--dsw-alias-label-secondary);user-select:none}
+.wsm-topicSubgroupList{margin-left:18px;border-left:0.5px solid var(--dsw-alias-border-l3);padding-left:2px}
 @media (hover:hover){.wsm-topicGroupRow:hover{background:var(--dsw-alias-interactive-bg-hover)}}
+.wsm-topicGroupRow.wsm-menuOpen{background:var(--dsw-alias-interactive-bg-hover)}
+.wsm-topicGroupRow[data-drop-active='true']{background:var(--dsw-alias-interactive-bg-hover);box-shadow:inset 0 0 0 1px var(--dsw-alias-state-business-primary)}
+.wsm-topicGroupRow[data-current='true'] .wsm-topicGroupIcon{color:var(--dsw-alias-state-business-primary)}
+/* Group row: like the workspace row, the group logo swaps to the expand
+   triangle on hover — only one icon cell shows at a time. */
+.wsm-topicGroupRow .wsm-topicChevron{display:none}
+@media (hover:hover){
+  .wsm-topicGroupRow:hover .wsm-topicChevron{display:inline-flex}
+  .wsm-topicGroupRow:hover .wsm-topicGroupIcon{display:none}
+}
 .wsm-topicGroupName{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.wsm-topicCount{flex:none;font-size:12px;color:var(--dsw-alias-label-tertiary)}
-.wsm-topicGroupActions{flex:none;display:inline-flex;gap:2px}
+.wsm-topicSpacer{flex:none;width:14px}
+.wsm-topicGroupActions{flex:none;display:none;align-items:center;gap:2px}
+@media (hover:hover){.wsm-topicGroupRow:hover .wsm-topicGroupActions{display:inline-flex}}
+@media (hover:hover){.wsm-topicGroupRow.wsm-menuOpen .wsm-topicGroupActions{display:inline-flex}}
+@media (hover:none){.wsm-topicGroupRow .wsm-topicGroupActions{display:inline-flex}}
 .wsm-topicIconBtn{border:none;border-radius:var(--dsw-radius-xs);background:transparent;color:var(--dsw-alias-label-tertiary);width:24px;height:24px;padding:0;display:inline-flex;align-items:center;justify-content:center;cursor:pointer}
 @media (hover:hover){.wsm-topicIconBtn:hover{color:var(--dsw-alias-label-primary);background:var(--dsw-alias-interactive-bg-hover)}}
 .wsm-topicSessionRow{position:relative;display:flex;align-items:center;gap:8px;height:32px;padding:0 6px;border-radius:var(--dsw-radius-sm);cursor:pointer;color:var(--dsw-alias-label-primary);user-select:none}
+/* A Session row that lives under a group is indented past the group's logo
+   cell, so its own logo (status slot) and title sit slightly to the right of
+   the parent group logo at every nesting level. Ungrouped Sessions stay
+   flush with the Workspace's group rows. */
+.wsm-topicGroupBody>.wsm-topicSessionRow{padding-left:18px}
+.wsm-topicGroupBody>.wsm-topicOverflowButton{padding-left:42px}
 @media (hover:hover){.wsm-topicSessionRow:hover{background:var(--dsw-alias-interactive-bg-hover)}}
-.wsm-topicSessionRow[data-selected='true']{background:var(--dsw-alias-interactive-bg-selected)}
+/* Like the shipped Session row: the hover/focus actions strip (the shared
+   ellipsis menu button) appears on hover, focus-within and while its menu is
+   open; an open menu also pins the hover fill. The resting time label makes
+   room for the strip, exactly like the shipped row's resting cell. */
+.wsm-topicSessionRow.wsm-menuOpen{background:var(--dsw-alias-interactive-bg-hover)}
+.wsm-topicSessionActions{flex:none;display:none;align-items:center;gap:12px;margin-left:1px}
+@media (hover:hover){
+  .wsm-topicSessionRow:hover .wsm-topicSessionActions,
+  .wsm-topicSessionRow.wsm-menuOpen .wsm-topicSessionActions,
+  html[data-input-modality='keyboard'] .wsm-topicSessionRow:focus-within .wsm-topicSessionActions{display:inline-flex}
+  .wsm-topicSessionRow:hover .wsm-topicTime,
+  .wsm-topicSessionRow.wsm-menuOpen .wsm-topicTime,
+  html[data-input-modality='keyboard'] .wsm-topicSessionRow:focus-within .wsm-topicTime{display:none}
+}
+@media (hover:none){.wsm-topicSessionActions{display:inline-flex}}
+.wsm-topicSessionRow[data-dragging='true']{opacity:.45}
+.wsm-topicSessionRow[data-drop-active='true']{background:var(--dsw-alias-interactive-bg-hover);box-shadow:inset 0 0 0 1px var(--dsw-alias-state-business-primary)}
+/* Match the shipped Session row's selected fill: the theme has no dedicated
+   selected-surface token, and the shipped browser uses the hover fill. */
+.wsm-topicSessionRow[data-selected='true']{background:var(--dsw-alias-interactive-bg-hover)}
 .wsm-topicSessionRow[data-archived='true']{color:var(--dsw-alias-label-tertiary)}
 .wsm-topicSlot{flex:none;width:16px;display:inline-flex;align-items:center;justify-content:center}
 .wsm-visuallyHidden{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
@@ -275,10 +481,12 @@ window.__ModuleLoader__.load({
 .wsm-topicPin{flex:none;color:var(--dsw-alias-label-tertiary);display:inline-flex}
 .wsm-topicBadge{flex:none;display:inline-flex;align-items:center;gap:3px;max-width:96px;color:var(--dsw-alias-label-tertiary)}
 .wsm-topicBadgeName{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px;line-height:16px}
-.wsm-topicEmpty{padding:10px 6px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}
-.wsm-topicHover{display:flex;flex-direction:column;gap:8px;max-width:320px}
-.wsm-topicHoverTitle{color:var(--dsw-alias-hovercard-label-primary);overflow-wrap:anywhere;font-size:14px;line-height:20px}
-.wsm-topicHoverMeta{display:flex;align-items:center;gap:6px;font-size:12px;line-height:18px;color:var(--dsw-alias-hovercard-label-tertiary)}
+.wsm-topicOverflowButton{width:100%;height:28px;border:none;border-radius:var(--dsw-radius-sm);padding:0 6px 0 30px;background:transparent;cursor:pointer;text-align:left;font:inherit;font-size:12px;color:var(--dsw-alias-label-tertiary)}
+@media (hover:hover){.wsm-topicOverflowButton:hover{color:var(--dsw-alias-label-secondary)}}
+.wsm-topicHover{display:flex;flex-direction:column;gap:8px}
+.wsm-topicHoverTitle{font-size:14px;line-height:20px;color:var(--dsw-alias-hovercard-label-primary);overflow-wrap:anywhere}
+.wsm-topicHoverPath{font-size:12px;line-height:16px;color:var(--dsw-alias-hovercard-label-secondary);word-break:break-all}
+.wsm-topicHoverTime{font-size:12px;line-height:16px;color:var(--dsw-alias-hovercard-label-secondary)}
 `
 
     /** Minimal observable store; the browser bundle cannot import the Client store package. */
@@ -338,12 +546,26 @@ window.__ModuleLoader__.load({
 
     /** The group document plus its one-shot load. Load failures surface once through `onError`. */
     function createGroupsSource() {
-      const store = createStore({ status: 'loading', groups: [], message: '' })
+      const store = createStore({ status: 'loading', groups: [], executions: [], message: '' })
       let inFlight
       let onError
+      let onReady
+      /** Publish one Host response as the current document. */
+      const publish = (value) => {
+        store.set({
+          status: 'ready',
+          groups: value.groups ?? [],
+          executions: value.executions ?? [],
+          platform: typeof value.platform === 'string' ? value.platform : undefined,
+          message: '',
+        })
+      }
       const load = () => {
         inFlight ??= call('state')
-          .then((value) => { store.set({ status: 'ready', groups: value.groups ?? [], message: '' }) })
+          .then((value) => {
+            publish(value)
+            onReady?.(value)
+          })
           .catch((error) => {
             const message = error?.code === 'route-missing'
               ? null
@@ -351,6 +573,7 @@ window.__ModuleLoader__.load({
             store.set({
               status: 'error',
               groups: [],
+              executions: [],
               message: message ?? '',
               routeMissing: error?.code === 'route-missing',
             })
@@ -362,65 +585,62 @@ window.__ModuleLoader__.load({
       return {
         store,
         load,
+        publish,
         /** Install the failure reporter before the first `load()`. */
         setOnError: (report) => { onError = report },
+        /** Install the first-success reporter before the first `load()`. */
+        setReady: (report) => { onReady = report },
       }
     }
 
     /* --------------------------------------------------------------- dialogs */
 
-    /** One dialog at a time: manage, prompt, rename, create, delete, or move-in. */
-    function GroupDialogs({ useRequest, useGroups, useWorkspaces, useSessions, actions, t }) {
+    /**
+     * The group dialog surface. Creation stays at the workspace's top level
+     * (or under a parent when opened from a group row's "New subgroup"), and
+     * the group row's context menu opens the edit and delete dialog here as
+     * well. Edit changes the name and the starter prompt together.
+     */
+    function GroupDialogs({ useRequest, useGroups, actions, t, browse }) {
       const request = useRequest(value => value)
       const groupsState = useGroups(state => state)
-      const workspaces = useWorkspaces(state => state)
-      const sessions = useSessions(state => state)
       const [name, setName] = useState('')
       const [prompt, setPrompt] = useState('')
       const nonce = request?.nonce
 
+      const targetGroup = request?.groupId === undefined
+        ? undefined
+        : groupsState.groups.find(entry => entry.id === request.groupId)
       useEffect(() => {
         if (request === null || request === undefined) return
-        const group = request.groupId === undefined
-          ? undefined
-          : groupsState.groups.find(entry => entry.id === request.groupId)
-        // A new request resets both fields; later edits are the user's.
+        // A new request resets all fields; later edits are the user's.
         // eslint-disable-next-line react-hooks/exhaustive-deps
-        if (request.kind === 'prompt') { setName(''); setPrompt(group?.prompt ?? '') }
-        else if (request.kind === 'rename') { setName(group?.name ?? ''); setPrompt('') }
-        else { setName(request.suggestion === undefined ? '' : request.suggestion.trim()); setPrompt('') }
+        if (request.kind === 'edit') {
+          setName(targetGroup?.name ?? '')
+          setPrompt(targetGroup?.prompt ?? '')
+        } else {
+          setName(request.suggestion === undefined ? '' : request.suggestion.trim())
+          setPrompt('')
+        }
       }, [nonce])
 
       if (request === null || request === undefined) return null
-      const group = request.groupId === undefined
-        ? undefined
-        : groupsState.groups.find(entry => entry.id === request.groupId)
-      if (request.kind !== 'create' && request.kind !== 'assign' && request.kind !== 'manage' && group === undefined) return null
-      const workspace = workspaces.items.find(entry => entry.workspaceId === (request.workspaceId ?? group?.workspaceId))
+      if (request.kind === 'execution.manage') {
+        return h(ExecutionManagerDialog, { request, useGroups, actions, t, browse })
+      }
+      if (request.kind === 'execution.create' || request.kind === 'execution.edit'
+        || request.kind === 'execution.delete') {
+        return h(ExecutionEditorDialog, { request, useGroups, actions, t, browse })
+      }
+      if (request.kind !== 'create' && request.kind !== 'edit'
+        && request.kind !== 'delete') return null
+      if (request.kind !== 'create' && targetGroup === undefined) return null
 
-      // The Modal owns the footer row's layout (right-aligned, 8px gap), so the
-      // buttons are returned as a fragment rather than a wrapper of our own.
-      // A destructive dialog focuses Cancel, like the host's own warning dialogs.
-      const footer = (label, onConfirm, variant, disabled = false, extraClass, focusCancel = false) => [
-        h(Button, {
-          key: 'cancel',
-          variant: 'outline',
-          ...(focusCancel ? { 'data-modal-autofocus': '' } : {}),
-          onClick: actions.closeDialog,
-        }, t('cancel')),
-        h(Button, { key: 'ok', variant, className: extraClass, disabled, onClick: onConfirm }, label),
-      ]
-
-      /**
-       * The group-name field, shared by Create and Rename. Enter submits, but not
-       * while an IME is composing (the keypress that closes a Chinese candidate
-       * list must not also confirm the dialog).
-       */
-      const nameField = ({ autoFocus, invalid, onSubmit }) => [
-        h('label', { key: 'label', className: 'wsm-fieldLabel', htmlFor: 'wsm-name-field' }, t('name.label')),
+      const nameField = ({ autoFocus, invalid, onSubmit, label, id }) => [
+        h('label', { key: 'label', className: 'wsm-fieldLabel', htmlFor: id }, label ?? t('name.label')),
         h('input', {
           key: 'input',
-          id: 'wsm-name-field',
+          id,
           className: 'wsm-input',
           type: 'text',
           value: name,
@@ -443,145 +663,21 @@ window.__ModuleLoader__.load({
           : null,
       ].filter(Boolean)
 
-      if (request.kind === 'manage') {
-        // Every verb a group folder row used to offer, one level deep: the
-        // submenu-style actions render as plain rows inside this dialog.
-        const list = groupsState.groups.filter(entry => entry.workspaceId === request.workspaceId)
-        const groupActions = (entry) => [
-          h('button', {
-            key: 'new', type: 'button', className: 'wsm-manageAction',
-            onClick: () => { void actions.startSessionInGroup(entry) },
-          }, t('newSession')),
-          h('button', {
-            key: 'assign', type: 'button', className: 'wsm-manageAction',
-            onClick: () => { actions.openDialog({ kind: 'assign', groupId: entry.id }) },
-          }, t('addSession')),
-          h('button', {
-            key: 'prompt', type: 'button', className: 'wsm-manageAction',
-            onClick: () => { actions.openDialog({ kind: 'prompt', groupId: entry.id }) },
-          }, t('editPrompt')),
-          h('button', {
-            key: 'rename', type: 'button', className: 'wsm-manageAction',
-            onClick: () => { actions.openDialog({ kind: 'rename', groupId: entry.id }) },
-          }, t('rename')),
-          h('button', {
-            key: 'delete', type: 'button', className: 'wsm-manageAction wsm-danger',
-            onClick: () => { actions.openDialog({ kind: 'delete', groupId: entry.id }) },
-          }, t('delete')),
-        ]
-        return h(Modal, {
-          open: true,
-          title: t('manage.title'),
-          closeLabel: t('close'),
-          onClose: actions.closeDialog,
-          className: 'wsm-dialog',
-          contentClassName: 'wsm-dialogContent',
-          footer: h(Button, {
-            key: 'close', variant: 'outline', 'data-modal-autofocus': '', onClick: actions.closeDialog,
-          }, t('close')),
-        }, h('div', { className: 'wsm-form' }, list.length === 0
-          ? h('div', { key: 'empty', className: 'wsm-hint' }, t('manage.empty'))
-          : h('div', { key: 'list', className: 'wsm-manageList' }, list.map(entry => h('div', {
-            key: entry.id, className: 'wsm-manageRow',
-          }, [
-            h('div', { key: 'title', className: 'wsm-manageTitle' }, [
-              h(IconLayersOutlineRegular, { key: 'icon', size: 12 }),
-              h('span', { key: 'name', className: 'wsm-manageName' }, entry.name),
-              h('span', { key: 'count', className: 'wsm-manageCount' }, `${entry.sessionIds.length}`),
-            ]),
-            h('div', { key: 'actions', className: 'wsm-manageActions' }, groupActions(entry)),
-          ])))))
-      }
-
-      if (request.kind === 'prompt') {
-        return h(Modal, {
-          open: true,
-          title: t('prompt.title'),
-          description: t('prompt.description'),
-          closeLabel: t('close'),
-          onClose: actions.closeDialog,
-          className: 'wsm-dialog',
-          contentClassName: 'wsm-dialogContent',
-          footer: footer(t('save'), () => { void actions.setPrompt(group.id, prompt, group.name) }, 'primary'),
-        }, h('div', { className: 'wsm-form' }, [
-          h('div', { key: 'field', className: 'wsm-field' }, [
-            h('label', { key: 'label', className: 'wsm-fieldLabel', htmlFor: 'wsm-prompt-field' }, t('prompt.label')),
-            h('textarea', {
-              key: 'input',
-              id: 'wsm-prompt-field',
-              className: 'wsm-textarea',
-              value: prompt,
-              rows: 4,
-              placeholder: t('prompt.placeholder'),
-              'data-modal-autofocus': '',
-              spellCheck: false,
-              onChange: (event) => { setPrompt(event.target.value) },
-            }),
-          ]),
-          h('div', { key: 'hint', className: 'wsm-hint' }, t('prompt.saveHint')),
-        ]))
-      }
-
-      if (request.kind === 'create') {
-        const blank = name.trim() === ''
-        // Blocked instead of auto-suffixed: a silently renamed group is harder
-        // to find again than one the user renames while the dialog is open.
-        const duplicate = !blank && groupsState.groups.some(entry => entry.workspaceId === request.workspaceId
-          && entry.name.toLocaleLowerCase() === name.trim().toLocaleLowerCase())
-        const submit = () => {
-          if (blank || duplicate) return
-          void actions.createGroup(request.workspaceId, name.trim(), prompt, request.sessionId)
-        }
-        return h(Modal, {
-          open: true,
-          title: t('create.title'),
-          closeLabel: t('close'),
-          onClose: actions.closeDialog,
-          className: 'wsm-dialog',
-          contentClassName: 'wsm-dialogContent',
-          footer: footer(t('create'), submit, 'primary', blank || duplicate),
-        }, h('div', { className: 'wsm-form' }, [
-          h('div', { key: 'name', className: 'wsm-field' }, [
-            ...nameField({ autoFocus: true, invalid: duplicate, onSubmit: submit }),
-          ]),
-          h('div', { key: 'prompt', className: 'wsm-field' }, [
-            h('label', { key: 'label', className: 'wsm-fieldLabel', htmlFor: 'wsm-create-prompt' }, t('prompt.label')),
-            h('textarea', {
-              key: 'input',
-              id: 'wsm-create-prompt',
-              className: 'wsm-textarea',
-              value: prompt,
-              rows: 4,
-              placeholder: t('prompt.placeholder'),
-              spellCheck: false,
-              onChange: (event) => { setPrompt(event.target.value) },
-            }),
-            // The prompt is optional; say so where the field is, not only in docs.
-            h('div', { key: 'hint', className: 'wsm-hint' }, t('prompt.saveHint')),
-          ]),
-        ]))
-      }
-
-      if (request.kind === 'rename') {
-        const blank = name.trim() === ''
-        const duplicate = !blank && groupsState.groups.some(entry => entry.id !== group.id
-          && entry.workspaceId === group.workspaceId
-          && entry.name.toLocaleLowerCase() === name.trim().toLocaleLowerCase())
-        const submit = () => {
-          if (blank || duplicate) return
-          void actions.renameGroup(group.id, name.trim())
-        }
-        return h(Modal, {
-          open: true,
-          title: t('rename.title'),
-          closeLabel: t('close'),
-          onClose: actions.closeDialog,
-          className: 'wsm-dialog',
-          contentClassName: 'wsm-dialogContent',
-          footer: footer(t('save'), submit, 'primary', blank || duplicate),
-        }, h('div', { className: 'wsm-form' }, h('div', { className: 'wsm-field' },
-          nameField({ autoFocus: true, invalid: duplicate, onSubmit: submit }))))
-      }
+      const footer = (label, onClick, disabled = false, extraClass, focusCancel = false, variant = 'primary') => [
+        h(Button, {
+          key: 'cancel',
+          variant: 'outline',
+          ...(focusCancel ? { 'data-modal-autofocus': '' } : {}),
+          onClick: actions.closeDialog,
+        }, t('cancel')),
+        h(Button, {
+          key: 'ok',
+          variant,
+          className: extraClass,
+          disabled,
+          onClick,
+        }, label),
+      ]
 
       if (request.kind === 'delete') {
         return h(Modal, {
@@ -593,38 +689,519 @@ window.__ModuleLoader__.load({
           onClose: actions.closeDialog,
           className: 'wsm-dialog',
           contentClassName: 'wsm-dialogContent',
-          footer: footer(t('delete.confirm'), () => { void actions.deleteGroup(group.id, group.name) }, 'outline', false, 'wsm-dangerButton', true),
-        }, h('div', { className: 'wsm-form' }, h('div', { className: 'wsm-confirmName' }, group.name)))
+          footer: footer(t('delete.confirm'), () => {
+            void actions.deleteGroup(targetGroup.id, targetGroup.name)
+          }, false, 'wsm-dangerButton', true, 'outline'),
+        }, h('div', { className: 'wsm-form' },
+          h('div', { className: 'wsm-confirmName' }, targetGroup.name)))
       }
 
-      const taken = new Set(groupsState.groups.flatMap(entry => entry.sessionIds))
-      const archived = new Set(workspaces.archivedSessionIds ?? [])
-      // The candidate pool is the owning Workspace's own Sessions; a group never
-      // spans Workspaces because a Session's cwd belongs to exactly one.
-      const candidates = (workspace?.sessionIds ?? []).filter((sessionId) => {
-        const summary = sessions.byId[sessionId]
-        if (summary === undefined || summary.blank) return false
-        if (archived.has(sessionId) || taken.has(sessionId)) return false
-        return true
-      })
+      if (request.kind === 'edit') {
+        const blank = name.trim() === ''
+        const duplicate = !blank && groupsState.groups.some(entry => entry.id !== targetGroup.id
+          && entry.workspaceId === targetGroup.workspaceId
+          && (entry.parentId ?? undefined) === (targetGroup.parentId ?? undefined)
+          && entry.name.toLocaleLowerCase() === name.trim().toLocaleLowerCase())
+        const submit = () => {
+          if (blank || duplicate) return
+          void actions.editGroup(targetGroup.id, name.trim(), prompt)
+        }
+        return h(Modal, {
+          open: true,
+          title: t('edit.title'),
+          closeLabel: t('close'),
+          onClose: actions.closeDialog,
+          className: 'wsm-dialog',
+          contentClassName: 'wsm-dialogContent',
+          footer: footer(t('save'), submit, blank || duplicate),
+        }, h('div', { className: 'wsm-form' }, [
+          h('div', { key: 'name', className: 'wsm-field' }, [
+            ...nameField({ autoFocus: true, invalid: duplicate, onSubmit: submit, id: 'wsm-edit-name-field' }),
+          ]),
+          h('div', { key: 'prompt', className: 'wsm-field' }, [
+            h('label', { key: 'label', className: 'wsm-fieldLabel', htmlFor: 'wsm-prompt-field' }, t('prompt.label')),
+            h('textarea', {
+              key: 'input',
+              id: 'wsm-prompt-field',
+              className: 'wsm-textarea',
+              value: prompt,
+              rows: 4,
+              placeholder: t('create.prompt.placeholder'),
+              spellCheck: false,
+              onChange: (event) => { setPrompt(event.target.value) },
+            }),
+            h('div', { key: 'hint', className: 'wsm-hint' }, t('create.prompt.saveHint')),
+          ]),
+        ]))
+      }
+
+      const parentId = request.parentId
+      const blank = name.trim() === ''
+      // Blocked instead of auto-suffixed: a silently renamed group is harder
+      // to find again than one the user renames while the dialog is open.
+      const duplicate = !blank && groupsState.groups.some(entry => entry.workspaceId === request.workspaceId
+        && (entry.parentId ?? undefined) === parentId
+        && entry.name.toLocaleLowerCase() === name.trim().toLocaleLowerCase())
+      const submit = () => {
+        if (blank || duplicate) return
+        void actions.createGroup(request.workspaceId, name.trim(), prompt, request.sessionId, parentId)
+      }
       return h(Modal, {
         open: true,
-        title: t('assign.title'),
-        description: t('assign.description'),
+        title: parentId === undefined ? t('create.title') : t('create.subgroup.title'),
         closeLabel: t('close'),
         onClose: actions.closeDialog,
         className: 'wsm-dialog',
         contentClassName: 'wsm-dialogContent',
+        footer: footer(t('create'), submit, blank || duplicate),
+      }, h('div', { className: 'wsm-form' }, [
+        h('div', { key: 'name', className: 'wsm-field' }, [
+          ...nameField({ autoFocus: true, invalid: duplicate, onSubmit: submit, id: 'wsm-name-field' }),
+        ]),
+        h('div', { key: 'prompt', className: 'wsm-field' }, [
+          h('label', { key: 'label', className: 'wsm-fieldLabel', htmlFor: 'wsm-create-prompt' }, t('create.prompt')),
+          h('textarea', {
+            key: 'input',
+            id: 'wsm-create-prompt',
+            className: 'wsm-textarea',
+            value: prompt,
+            rows: 4,
+            placeholder: t('create.prompt.placeholder'),
+            spellCheck: false,
+            onChange: (event) => { setPrompt(event.target.value) },
+          }),
+          // The prompt is optional; say so where the field is, not only in docs.
+          h('div', { key: 'hint', className: 'wsm-hint' }, t('create.prompt.saveHint')),
+        ]),
+      ]))
+    }
+
+
+    /* ---------------------------------------------------------- executions */
+
+    /** Run modes offered by the execution editor, in display order. */
+    const EXEC_MODES = ['terminal', 'background']
+
+    /** The editor fields of one execution, or blanks for a new one. */
+    function executionDraft(execution) {
+      return {
+        name: execution?.name ?? '',
+        command: execution?.command ?? '',
+        cwd: execution?.cwd ?? '',
+        mode: execution?.mode === 'background' ? 'background' : 'terminal',
+      }
+    }
+
+    /**
+     * Fields shared by every execution dialog: name, command, working
+     * directory (typed or picked), and run mode. The Browse button uses the
+     * Host's directory picker when the deployment offers one and falls back to
+     * an in-app directory listing otherwise.
+     */
+    function ExecutionFields({ value, onChange, t, browse, submitRef }) {
+      const idBase = useId()
+      const [pickerOpen, setPickerOpen] = useState(false)
+      const [listing, setListing] = useState(null)
+      const [browseLoading, setBrowseLoading] = useState(false)
+      const [browseError, setBrowseError] = useState('')
+      const [browseBusy, setBrowseBusy] = useState(false)
+      const fieldId = name => `${idBase}-${name}`
+      const enterSubmits = (event) => {
+        if (event.key !== 'Enter' || event.nativeEvent?.isComposing === true || event.keyCode === 229) return
+        event.preventDefault()
+        submitRef?.current?.()
+      }
+      const loadListing = async (path) => {
+        if (typeof browse?.listDirectory !== 'function') {
+          setBrowseError(t('exec.error.browse'))
+          return
+        }
+        setBrowseLoading(true)
+        setBrowseError('')
+        try {
+          setListing(await browse.listDirectory(path))
+        } catch (error) {
+          setBrowseError(error instanceof Error ? error.message : String(error))
+        } finally {
+          setBrowseLoading(false)
+        }
+      }
+      const openInAppBrowser = async (path) => {
+        setPickerOpen(true)
+        setListing(null)
+        await loadListing(path)
+      }
+      const chooseDirectory = async () => {
+        if (browseBusy) return
+        setBrowseBusy(true)
+        setBrowseError('')
+        const start = value.cwd.trim() === '' ? undefined : value.cwd.trim()
+        try {
+          if (typeof browse?.pickDirectory === 'function') {
+            const picked = await browse.pickDirectory()
+            if (typeof picked === 'string' && picked !== '') {
+              onChange({ ...value, cwd: picked })
+              return
+            }
+            // `null` means the operator dismissed the native chooser.
+            if (picked === null) return
+          }
+          await openInAppBrowser(start)
+        } catch {
+          // A deployment without a native chooser browses in the app instead.
+          await openInAppBrowser(start)
+        } finally {
+          setBrowseBusy(false)
+        }
+      }
+      const pickDir = (path) => {
+        onChange({ ...value, cwd: path })
+        setPickerOpen(false)
+      }
+      const parentCrumb = listing !== null && Array.isArray(listing.crumbs) && listing.crumbs.length > 1
+        ? listing.crumbs[listing.crumbs.length - 2]
+        : undefined
+      return [
+        h('div', { key: 'name', className: 'wsm-field' }, [
+          h('label', { key: 'label', className: 'wsm-fieldLabel', htmlFor: fieldId('name') }, t('exec.name')),
+          h('input', {
+            key: 'input',
+            id: fieldId('name'),
+            className: 'wsm-input',
+            type: 'text',
+            value: value.name,
+            spellCheck: false,
+            autoComplete: 'off',
+            'aria-required': 'true',
+            'data-modal-autofocus': '',
+            onChange: (event) => { onChange({ ...value, name: event.target.value }) },
+            onKeyDown: enterSubmits,
+          }),
+        ]),
+        h('div', { key: 'command', className: 'wsm-field' }, [
+          h('label', { key: 'label', className: 'wsm-fieldLabel', htmlFor: fieldId('command') }, t('exec.command')),
+          h('textarea', {
+            key: 'input',
+            id: fieldId('command'),
+            className: 'wsm-textarea wsm-mono',
+            value: value.command,
+            rows: 3,
+            placeholder: t('exec.command.placeholder'),
+            spellCheck: false,
+            'aria-required': 'true',
+            onChange: (event) => { onChange({ ...value, command: event.target.value }) },
+          }),
+        ]),
+        h('div', { key: 'cwd', className: 'wsm-field' }, [
+          h('label', { key: 'label', className: 'wsm-fieldLabel', htmlFor: fieldId('cwd') }, t('exec.cwd')),
+          h('div', { key: 'row', className: 'wsm-cwdRow' }, [
+            h('input', {
+              key: 'input',
+              id: fieldId('cwd'),
+              className: 'wsm-input',
+              type: 'text',
+              value: value.cwd,
+              spellCheck: false,
+              autoComplete: 'off',
+              placeholder: t('exec.cwd.placeholder'),
+              'aria-required': 'true',
+              onChange: (event) => { onChange({ ...value, cwd: event.target.value }) },
+              onKeyDown: enterSubmits,
+            }),
+            h(Button, {
+              key: 'browse',
+              variant: 'outline',
+              size: 'md',
+              className: 'wsm-cwdBrowse',
+              disabled: browseBusy,
+              onClick: () => { void chooseDirectory() },
+            }, t('exec.browse')),
+          ]),
+        ]),
+        h('div', { key: 'mode', className: 'wsm-field' }, [
+          h('label', { key: 'label', className: 'wsm-fieldLabel', htmlFor: fieldId('mode') }, t('exec.mode')),
+          h('select', {
+            key: 'select',
+            id: fieldId('mode'),
+            className: 'wsm-select',
+            value: value.mode,
+            onChange: (event) => { onChange({ ...value, mode: event.target.value }) },
+          }, EXEC_MODES.map(mode => h('option', {
+            key: mode,
+            value: mode,
+          }, t(mode === 'background' ? 'exec.mode.background' : 'exec.mode.terminal')))),
+          value.mode === 'background'
+            ? h('div', { key: 'hint', className: 'wsm-hint' }, t('exec.mode.backgroundHint'))
+            : null,
+        ]),
+        pickerOpen
+          ? h(Modal, {
+            key: 'browser',
+            open: true,
+            title: t('exec.browse.title'),
+            closeLabel: t('close'),
+            onClose: () => { setPickerOpen(false); setBrowseError('') },
+            className: 'wsm-dialog',
+            contentClassName: 'wsm-dialogContent',
+            footer: [
+              h(Button, {
+                key: 'cancel',
+                variant: 'outline',
+                onClick: () => { setPickerOpen(false); setBrowseError('') },
+              }, t('cancel')),
+              h(Button, {
+                key: 'pick',
+                variant: 'primary',
+                disabled: listing === null,
+                onClick: () => { if (listing !== null) pickDir(listing.path) },
+              }, t('exec.browse.pick')),
+            ],
+          }, h('div', { className: 'wsm-form' }, [
+            h('div', { key: 'path', className: 'wsm-hint wsm-break' }, listing?.path ?? value.cwd),
+            browseError === ''
+              ? null
+              : h('div', { key: 'error', className: 'wsm-fieldError', role: 'alert' }, t('exec.browse.error', { message: browseError })),
+            browseLoading
+              ? h('div', { key: 'loading', className: 'wsm-hint' }, t('exec.browse.loading'))
+              : h('div', { key: 'list', className: 'wsm-pickList wsm-dirList' }, [
+                parentCrumb === undefined
+                  ? null
+                  : h('button', {
+                    key: 'up',
+                    type: 'button',
+                    className: 'wsm-pickRow',
+                    onClick: () => { void loadListing(parentCrumb.path) },
+                  }, t('exec.browse.up')),
+                ...((listing?.entries ?? []).map(entry => h('button', {
+                  key: entry.path,
+                  type: 'button',
+                  className: 'wsm-pickRow',
+                  title: entry.path,
+                  onClick: () => { void loadListing(entry.path) },
+                }, h('span', { className: 'wsm-pickTitle' }, entry.name)))),
+                listing !== null && (listing.entries ?? []).length === 0
+                  ? h('div', { key: 'empty', className: 'wsm-hint' }, t('exec.browse.empty'))
+                  : null,
+              ]),
+          ]))
+          : null,
+      ]
+    }
+
+    /** Create, edit, or delete one execution configuration. */
+    function ExecutionEditorDialog({ request, useGroups, actions, t, browse }) {
+      const state = useGroups(current => current)
+      const target = request.executionId === undefined
+        ? undefined
+        : (state.executions ?? []).find(entry => entry.id === request.executionId)
+      const [draft, setDraft] = useState(() => ({
+        ...executionDraft(request.kind === 'execution.edit' ? target : undefined),
+        cwd: request.kind === 'execution.create' ? (request.cwd ?? '') : (target?.cwd ?? ''),
+      }))
+      const nonce = request?.nonce
+      useEffect(() => {
+        if (request === null || request === undefined) return
+        setDraft({
+          ...executionDraft(request.kind === 'execution.edit' ? target : undefined),
+          cwd: request.kind === 'execution.create' ? (request.cwd ?? '') : (target?.cwd ?? ''),
+        })
+        // A new request resets all fields; later edits are the user's.
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+      }, [nonce])
+      if (target === undefined && request.kind !== 'execution.create') return null
+      if (request.kind === 'execution.delete') {
+        return h(Modal, {
+          open: true,
+          tone: 'warning',
+          title: t('exec.delete.title'),
+          description: t('exec.delete.description'),
+          closeLabel: t('close'),
+          onClose: actions.closeDialog,
+          className: 'wsm-dialog',
+          contentClassName: 'wsm-dialogContent',
+          footer: [
+            h(Button, { key: 'cancel', variant: 'outline', 'data-modal-autofocus': '', onClick: actions.closeDialog }, t('cancel')),
+            h(Button, {
+              key: 'ok',
+              variant: 'outline',
+              className: 'wsm-dangerButton',
+              onClick: () => {
+                void actions.deleteExecution({
+                  ...target,
+                  ...(request.returnToManage === true && request.manage !== undefined
+                    ? { returnToManage: true, manage: request.manage }
+                    : {}),
+                })
+              },
+            }, t('exec.delete')),
+          ],
+        }, h('div', { className: 'wsm-form' }, h('div', { className: 'wsm-confirmName' }, target.name)))
+      }
+      const ready = draft.name.trim() !== '' && draft.command.trim() !== '' && draft.cwd.trim() !== ''
+      const submit = () => {
+        if (!ready) return
+        const payload = {
+          name: draft.name.trim(),
+          command: draft.command.trim(),
+          cwd: draft.cwd.trim(),
+          mode: draft.mode,
+        }
+        if (request.kind === 'execution.create') {
+          void actions.createExecution({
+            workspaceId: request.workspaceId,
+            groupId: request.groupId,
+            ...payload,
+            ...(request.returnToManage === true
+              ? { returnToManage: true, workspaceTitle: request.workspaceTitle, manage: request.manage }
+              : {}),
+          })
+        } else {
+          void actions.editExecution(target.id, {
+            ...payload,
+            ...(request.returnToManage === true && request.manage !== undefined
+              ? { returnToManage: true, manage: request.manage }
+              : {}),
+          })
+        }
+      }
+      const submitRef = { current: submit }
+      return h(Modal, {
+        open: true,
+        title: request.kind === 'execution.create' ? t('exec.create.title') : t('exec.edit.title'),
+        closeLabel: t('close'),
+        onClose: actions.closeDialog,
+        className: 'wsm-dialog',
+        contentClassName: 'wsm-dialogContent',
+        footer: [
+          h(Button, { key: 'cancel', variant: 'outline', onClick: actions.closeDialog }, t('cancel')),
+          h(Button, {
+            key: 'ok',
+            variant: 'primary',
+            disabled: !ready,
+            onClick: submit,
+          }, request.kind === 'execution.create' ? t('create') : t('save')),
+        ],
+      }, h('div', { className: 'wsm-form' }, h(ExecutionFields, {
+        value: draft,
+        onChange: setDraft,
+        t,
+        browse,
+        submitRef,
+      })))
+    }
+
+    /** Manage a Workspace's own executions, or those of one group. */
+    function ExecutionManagerDialog({ request, useGroups, actions, t }) {
+      const state = useGroups(current => current)
+      const executions = (state.executions ?? []).filter(entry => entry.workspaceId === request.workspaceId
+        && (request.groupId === undefined ? entry.groupId === undefined : entry.groupId === request.groupId))
+      /** Full path of one group, for labels in the Workspace-wide manager. */
+      const groupPathOf = (groupId) => {
+        if (groupId === undefined) return ''
+        const byId = new Map((state.groups ?? []).map(group => [group.id, group]))
+        const parts = []
+        const seen = new Set()
+        let cursor = byId.get(groupId)
+        while (cursor !== undefined && !seen.has(cursor.id)) {
+          seen.add(cursor.id)
+          parts.unshift(cursor.name)
+          cursor = cursor.parentId === undefined ? undefined : byId.get(cursor.parentId)
+        }
+        return parts.join(' / ')
+      }
+      const scopeTitle = request.groupId === undefined
+        ? (request.workspaceTitle ?? '')
+        : groupPathOf(request.groupId)
+      const create = () => {
+        actions.openDialog({
+          kind: 'execution.create',
+          workspaceId: request.workspaceId,
+          groupId: request.groupId,
+          cwd: request.cwd,
+          returnToManage: true,
+          workspaceTitle: request.workspaceTitle,
+        })
+      }
+      return h(Modal, {
+        open: true,
+        title: t('exec.manage.title'),
+        description: request.groupId === undefined
+          ? t('execMenu.workspaceHeader', { name: scopeTitle })
+          : t('execMenu.groupHeader', { name: scopeTitle }),
+        closeLabel: t('close'),
+        onClose: actions.closeDialog,
+        className: 'wsm-dialog',
+        contentClassName: 'wsm-dialogContent',
+        footer: [
+          h(Button, { key: 'new', variant: 'primary', onClick: create }, t('exec.add')),
+          h(Button, { key: 'close', variant: 'outline', onClick: actions.closeDialog }, t('close')),
+        ],
       }, h('div', { className: 'wsm-form' },
-        candidates.length === 0
-          ? h('div', { className: 'wsm-hint' }, t('assign.empty'))
-          : h('div', { className: 'wsm-pickList' }, candidates.map(sessionId => h('button', {
-            key: sessionId,
-            type: 'button',
-            className: 'wsm-pickRow',
-            onClick: () => { void actions.addSession(group.id, sessionId, group.name) },
-          }, h('span', { key: 'title', className: 'wsm-pickTitle' },
-            sessions.byId[sessionId]?.displayTitle ?? sessionId))))))
+        executions.length === 0
+          ? h('div', { className: 'wsm-hint' }, t('exec.empty'))
+          : h('div', { className: 'wsm-pickList' }, executions.map(execution => h('div', {
+            key: execution.id,
+            className: 'wsm-execRow',
+          }, [
+            h('div', { key: 'main', className: 'wsm-execMain' }, [
+              h('div', { key: 'name', className: 'wsm-execName' }, execution.name),
+              h('div', { key: 'meta', className: 'wsm-execMeta' }, [
+                h('span', { key: 'mode', className: 'wsm-execBadge' },
+                  t(execution.mode === 'background' ? 'exec.mode.background' : 'exec.mode.terminal')),
+                execution.groupId === undefined
+                  ? null
+                  : h('span', { key: 'group', className: 'wsm-execBadge' }, groupPathOf(execution.groupId)),
+                h('span', { key: 'cwd', className: 'wsm-execCwd', title: execution.cwd }, execution.cwd),
+              ]),
+              h('div', { key: 'command', className: 'wsm-execCommand', title: execution.command }, execution.command),
+            ]),
+            h('div', { key: 'actions', className: 'wsm-execActions' }, [
+              h(Button, {
+                key: 'run',
+                variant: 'ghost',
+                size: 'sm',
+                onClick: () => { actions.runExecution(execution) },
+              }, t('exec.run')),
+              h(Button, {
+                key: 'edit',
+                variant: 'ghost',
+                size: 'sm',
+                onClick: () => {
+                  actions.openDialog({
+                    kind: 'execution.edit',
+                    executionId: execution.id,
+                    returnToManage: true,
+                    manage: {
+                      workspaceId: request.workspaceId,
+                      groupId: request.groupId,
+                      workspaceTitle: request.workspaceTitle,
+                      cwd: request.cwd,
+                    },
+                  })
+                },
+              }, t('exec.edit')),
+              h(Button, {
+                key: 'delete',
+                variant: 'ghost',
+                size: 'sm',
+                className: 'wsm-dangerButton',
+                onClick: () => {
+                  actions.openDialog({
+                    kind: 'execution.delete',
+                    executionId: execution.id,
+                    returnToManage: true,
+                    manage: {
+                      workspaceId: request.workspaceId,
+                      groupId: request.groupId,
+                      workspaceTitle: request.workspaceTitle,
+                      cwd: request.cwd,
+                    },
+                  })
+                },
+              }, t('exec.delete')),
+            ]),
+          ]))))
+      )
     }
 
     /** The frame-wide transient notice. */
@@ -634,12 +1211,242 @@ window.__ModuleLoader__.load({
       return h(Toast, { key: notice.seq, text: notice.text, onDone: dismiss })
     }
 
+    /**
+     * Crash containment for the topic host, including the portal itself: the
+     * slot runner would retire a crashed entry for the rest of the page and
+     * leave the native body hidden behind an empty seat. Catching here lets
+     * the host switch back to the shipped "WorkSpace" view, keep the entry
+     * alive, and still leave the exact stack in the page console.
+     */
+    class TopicGuard extends React.Component {
+      constructor(props) {
+        super(props)
+        this.state = { failed: false }
+      }
+
+      static getDerivedStateFromError() {
+        return { failed: true }
+      }
+
+      componentDidCatch(error, info) {
+        // Distinct prefix: findable in a busy console with Cmd-F "wsm".
+        console.error('[wsm] 课题分组渲染崩溃：', error, info?.componentStack ?? '')
+        this.props.onCrash?.(error instanceof Error ? error.message : String(error))
+      }
+
+      render() {
+        if (this.state.failed) return null
+        return this.props.children
+      }
+    }
+
+    /**
+     * The portal step, kept in its own component inside the guard so a failure
+     * to render into the shipped list seat is caught like any other topic-view
+     * crash instead of taking down the host entry.
+     */
+    function TopicPortal({ target, children }) {
+      return ReactDOM.createPortal(children, target)
+    }
+
     /* ------------------------------------------------------ topic view */
 
-    /** Relative timestamp like the shipped rows' time label. */
-    function TopicTime({ at, now }) {
-      if (!at) return null
-      return h('span', { className: 'wsm-topicTime', 'aria-hidden': 'true' }, relativeTime(at, now))
+    /**
+     * Relative timestamp like the shipped rows' time label. The shared
+     * `relativeTime` returns `{ unit, n }`, not text, so it is mapped through
+     * this dictionary's `time.*` keys here (the shipped sidebar does the same
+     * with its own dictionary; the plugin's namespace has no `time.*` rows to
+     * inherit). Rendering the object itself is React error #31.
+     */
+    function relativeLabel(at, now, t) {
+      if (!Number.isFinite(at)) return undefined
+      const { unit, n } = relativeTime(at, now)
+      return unit === 'now' ? t('time.now') : t(`time.${unit}`, { n })
+    }
+
+    function TopicTime({ at, now, t }) {
+      const label = relativeLabel(at, now, t)
+      if (label === undefined) return null
+      return h('span', { className: 'wsm-topicTime', 'aria-hidden': 'true' }, label)
+    }
+
+    /**
+     * Show the blank rows plus the first `watermark` non-blank rows, in list
+     * order — the shipped browser's folding rule.
+     */
+    function topicWatermarkRows(sessionIds, watermark, isBlank) {
+      const rows = []
+      const hidden = []
+      let count = 0
+      for (const sessionId of sessionIds) {
+        if (isBlank(sessionId)) {
+          rows.push(sessionId)
+          continue
+        }
+        count += 1
+        if (count <= watermark) rows.push(sessionId)
+        else hidden.push(sessionId)
+      }
+      return { rows, hidden }
+    }
+
+    /**
+     * Smallest watermark that covers every attention-bearing Session: running,
+     * awaiting the user, or carrying an unread (not yet acknowledged)
+     * completion. What is running or awaiting acceptance can never fold away.
+     */
+    function requiredTopicWatermark(sessionIds, attentionIds, isBlank) {
+      let index = 0
+      let required = 0
+      for (const sessionId of sessionIds) {
+        if (isBlank(sessionId)) continue
+        index += 1
+        if (attentionIds.has(sessionId)) required = index
+      }
+      return required
+    }
+
+    /**
+     * Absolute creation time through the dictionary's date template, the same
+     * message-clock pattern the shipped workspace hover card uses (a plain
+     * toLocaleString would follow the browser language, not the app locale).
+     */
+    function createdLabel(iso, t) {
+      const at = typeof iso === 'string' ? new Date(iso).getTime() : Number.NaN
+      if (!Number.isFinite(at)) return undefined
+      const d = new Date(at)
+      const pad2 = (v) => String(v).padStart(2, '0')
+      const date = t('date.ymd', { y: d.getFullYear(), m: d.getMonth() + 1, d: d.getDate() })
+      return t('hover.created', { time: `${date} ${pad2(d.getHours())}:${pad2(d.getMinutes())}` })
+    }
+
+    /** POSIX home abbreviation for hover paths, matching the shipped rows' display rule. */
+    function abbreviateHomePath(path, home) {
+      if (home === undefined || home === '' || path === undefined || path === '') return path
+      if (/^[A-Za-z]:[\\/]/.test(path) || /^[A-Za-z]:[\\/]/.test(home)) return path
+      const root = home.replace(/\/+$/, '')
+      if (root === '' || root === '/') return path
+      if (path.replace(/\/+$/, '') === root) return '~'
+      if (path.startsWith(`${root}/`)) return `~${path.slice(root.length)}`
+      return path
+    }
+
+    /**
+     * One Workspace header row inside the topic view, built on the same
+     * affordances as the shipped rows: the folder-to-triangle hover swap, a
+     * hover-revealed action strip (the shared ellipsis menu button and New
+     * Session), right-click on the shared workspace menu target, and the
+     * shipped hover card. The row's gesture and its menu button share one
+     * opener id, so both mark the same open menu.
+     */
+    function TopicWorkspaceRow({
+      workspace, collapsed, containsCurrent, onToggle, onCreate,
+      newShortcut, home, getTriggerProps, toggleMenu, useOpener, useWorkspaceAccess,
+      dropActive, onDragOverTarget, onDragLeave, onDropSession, t,
+    }) {
+      const menuOpener = useId()
+      const menuOpen = typeof useOpener === 'function'
+        ? useOpener(opener => opener === menuOpener)
+        : undefined
+      const canCreate = typeof useWorkspaceAccess === 'function'
+        ? useWorkspaceAccess(workspace.workspaceId, 'session/create')
+        : false
+      const menuTarget = {
+        kind: 'workspace',
+        value: {
+          workspaceId: workspace.workspaceId,
+          path: workspace.path,
+          displayTitle: workspace.title,
+        },
+      }
+      const ownRow = h('div', {
+        className: `wsm-topicWorkspaceRow${menuOpen ? ' wsm-menuOpen' : ''}`,
+        'data-current': containsCurrent ? 'true' : undefined,
+        'data-drop-active': dropActive ? 'true' : undefined,
+        role: 'treeitem',
+        'aria-expanded': !collapsed,
+        onClick: onToggle,
+        onDragOver: (event) => {
+          if (event.dataTransfer?.types?.includes(SESSION_GROUP_DRAG_TYPE)) {
+            event.preventDefault()
+            event.dataTransfer.dropEffect = 'move'
+            onDragOverTarget?.()
+          }
+        },
+        onDragLeave: (event) => {
+          if (event.currentTarget.contains(event.relatedTarget)) return
+          onDragLeave?.()
+        },
+        onDrop: (event) => {
+          if (!event.dataTransfer?.types?.includes(SESSION_GROUP_DRAG_TYPE)) return
+          event.preventDefault()
+          event.stopPropagation()
+          onDropSession(event.dataTransfer.getData(SESSION_GROUP_DRAG_TYPE))
+        },
+        ...getTriggerProps(menuTarget, undefined, menuOpener),
+      }, [
+        h('span', { key: 'folder', className: 'wsm-topicSlot wsm-topicFolder' },
+          h(IconFolderOpenRegular, { size: 14 })),
+        h('span', { key: 'chevron', className: 'wsm-topicSlot wsm-topicChevron' },
+          h(IconTriangleRightFillRegular, {
+            size: 14,
+            className: collapsed ? 'wsm-topicArrow' : 'wsm-topicArrow wsm-topicArrowOpen',
+          })),
+        h('span', { key: 'name', className: 'wsm-topicWorkspaceName' }, workspace.title),
+        h('span', {
+          key: 'actions',
+          className: 'wsm-topicRowActions',
+          onClick: (event) => { event.stopPropagation() },
+        }, [
+          typeof toggleMenu === 'function'
+            ? h('button', {
+              key: 'menu',
+              type: 'button',
+              className: 'wsm-topicIconBtn wsm-menuBtn',
+              'data-context-menu-trigger': '',
+              'aria-label': t('topic.menuAria', { name: workspace.title }),
+              'aria-haspopup': 'menu',
+              'aria-expanded': menuOpen === true,
+              onPointerDown: (event) => { event.stopPropagation() },
+              onClick: (event) => {
+                event.stopPropagation()
+                event.currentTarget.focus({ preventScroll: true })
+                const rect = event.currentTarget.getBoundingClientRect()
+                toggleMenu(menuOpener, menuTarget, { x: rect.left, y: rect.bottom })
+              },
+            }, h(IconEllipsisOutlineRegular, { size: 14 }))
+            : null,
+          canCreate
+            ? h(Tooltip, {
+              key: 'create',
+              label: t('topic.newSession'),
+              shortcutKeys: newShortcut?.keys,
+              side: 'bottom', align: 'end', delayMs: 500, portal: true,
+            }, h('button', {
+              type: 'button',
+              className: 'wsm-topicIconBtn',
+              'aria-keyshortcuts': newShortcut?.aria,
+              'aria-label': t('topic.newSessionAria', { name: workspace.title }),
+              onClick: (event) => { event.stopPropagation(); onCreate() },
+            }, h(IconNewChatOutlineRegular, { size: 14 })))
+            : null,
+        ]),
+      ])
+      const created = createdLabel(workspace.createdAt, t)
+      return h(HoverCard, {
+        anchor: ownRow,
+        content: h('div', { className: 'wsm-topicHover' }, [
+          h('div', { key: 'title', className: 'wsm-topicHoverTitle' }, workspace.title),
+          h('div', { key: 'path', className: 'wsm-topicHoverPath' }, abbreviateHomePath(workspace.path, home)),
+          created === undefined ? null : h('div', { key: 'time', className: 'wsm-topicHoverTime' }, created),
+        ]),
+        openDelayMs: 800,
+        grouped: true,
+        disabled: menuOpen === true,
+        copyText: workspace.path,
+        copyLabel: t('topic.copy'),
+        copiedLabel: t('topic.copied'),
+      })
     }
 
     /**
@@ -647,7 +1454,10 @@ window.__ModuleLoader__.load({
      * menu (`getTriggerProps` with a session target), so right-click still
      * offers this plugin's group rows and the shipped session actions.
      */
-    function TopicSessionRow({ row, selected, onOpen, getTriggerProps, now, t }) {
+    function TopicSessionRow({
+      row, selected, dragging, onOpen, onDragStart, onDragEnd,
+      getTriggerProps, toggleMenu, useOpener, now, t,
+    }) {
       const status = row.pending
         ? { state: 'warning', label: t('topic.status.pending') }
         : row.running
@@ -657,17 +1467,48 @@ window.__ModuleLoader__.load({
             : row.unread
               ? { state: 'done', label: t('topic.status.unread') }
               : null
+      const draggable = row.blank !== true
+      // The row's gesture and its menu button share one opener id, exactly
+      // like the shipped Session row, so both mark the same open menu.
+      const menuOpener = useId()
+      const menuOpen = typeof useOpener === 'function'
+        ? useOpener(opener => opener === menuOpener)
+        : undefined
+      const menuTarget = row.blank
+        ? undefined
+        : { kind: 'session', value: { sessionId: row.id, displayTitle: row.title } }
       return h('div', {
-        className: 'wsm-topicSessionRow',
+        className: `wsm-topicSessionRow${menuOpen ? ' wsm-menuOpen' : ''}`,
         'data-selected': selected ? 'true' : undefined,
         'data-archived': row.archived ? 'true' : undefined,
+        'data-dragging': dragging ? 'true' : undefined,
         role: 'treeitem',
         'aria-selected': selected,
+        'aria-description': row.archived ? t('topic.archivedHint') : undefined,
         tabIndex: 0,
+        draggable,
+        onDragStart: draggable
+          ? (event) => {
+            event.stopPropagation()
+            event.dataTransfer.effectAllowed = 'move'
+            event.dataTransfer.setData(SESSION_GROUP_DRAG_TYPE, row.id)
+            event.dataTransfer.setData('text/plain', row.id)
+            onDragStart?.(row.id)
+          }
+          : undefined,
+        onDragEnd: draggable ? () => { onDragEnd?.() } : undefined,
         onClick: () => { onOpen(row.id) },
-        ...getTriggerProps(row.blank
-          ? undefined
-          : { kind: 'session', value: { sessionId: row.id, displayTitle: row.title } }),
+        // Right-click, ContextMenu and Shift+F10 come from the shared trigger;
+        // Enter/Space activate the row on the table surface, not in an inner
+        // control, matching the shipped Session row.
+        ...getTriggerProps(menuTarget, {
+          onKeyDown: (event) => {
+            if (event.target !== event.currentTarget || (event.key !== 'Enter' && event.key !== ' ')) return
+            if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
+            event.preventDefault()
+            onOpen(row.id)
+          },
+        }, menuOpener),
       }, [
         h('span', { key: 'slot', className: 'wsm-topicSlot' }, [
           status === null
@@ -678,7 +1519,33 @@ window.__ModuleLoader__.load({
             : h('span', { key: 'label', className: 'wsm-visuallyHidden' }, status.label),
         ]),
         h('span', { key: 'title', className: 'wsm-topicTitle' }, row.title),
-        h(TopicTime, { key: 'time', at: row.updatedAt, now }),
+        h(TopicTime, { key: 'time', at: row.updatedAt, now, t }),
+        // Hover/focus actions strip: the shipped ellipsis menu button for the
+        // same session menu target, with the same size and opener contract.
+        menuTarget !== undefined && typeof toggleMenu === 'function'
+          ? h('span', {
+            key: 'actions',
+            className: 'wsm-topicSessionActions',
+            onClick: (event) => { event.stopPropagation() },
+          }, [
+            h('button', {
+              key: 'menu',
+              type: 'button',
+              className: 'wsm-topicIconBtn wsm-menuBtn',
+              'data-context-menu-trigger': '',
+              'aria-label': t('topic.sessionMenuAria', { name: row.title }),
+              'aria-haspopup': 'menu',
+              'aria-expanded': menuOpen === true,
+              onPointerDown: (event) => { event.stopPropagation() },
+              onClick: (event) => {
+                event.stopPropagation()
+                event.currentTarget.focus({ preventScroll: true })
+                const rect = event.currentTarget.getBoundingClientRect()
+                toggleMenu(menuOpener, menuTarget, { x: rect.left, y: rect.bottom })
+              },
+            }, h(IconEllipsisOutlineRegular, { size: 14 })),
+          ])
+          : null,
         row.archived
           ? h('span', { key: 'archived', className: 'wsm-topicBadge' }, t('topic.row.archived'))
           : null,
@@ -686,42 +1553,211 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * One group row inside a Workspace section: folder glyph, name, count,
-     * and its actions. Expanding toggles the group's persisted flag.
+     * One group row inside a Workspace section: folder glyph, name, and its
+     * actions. Expanding toggles the group's persisted flag.
      */
-    function TopicGroupRow({ group, expanded, onToggle, onNewSession, onManage, t }) {
+    function TopicGroupRow({
+      group, expanded, containsCurrent, dropActive, onToggle, onNewSession,
+      onDragOverTarget, onDropSession, onDragLeave,
+      getTriggerProps, menuOpener, useOpener, t,
+    }) {
+      const menuOpen = typeof useOpener === 'function'
+        ? useOpener(opener => opener === menuOpener)
+        : undefined
+      const menuTarget = {
+        kind: 'workspace-magic.group',
+        value: { groupId: group.id, workspaceId: group.workspaceId },
+      }
       const actions = [
-        h(Tooltip, { key: 'new', label: t('topic.groupNew', { name: group.name }), side: 'bottom', delayMs: 500, portal },
+        h(Tooltip, { key: 'new', label: t('topic.groupNew', { name: group.name }), side: 'bottom', delayMs: 500, portal: true },
           h('button', {
             type: 'button',
             className: 'wsm-topicIconBtn',
             'aria-label': t('topic.groupNew', { name: group.name }),
             onClick: (event) => { event.stopPropagation(); onNewSession(group) },
           }, h(IconNewChatOutlineRegular, { size: 14 }))),
-        h(Tooltip, { key: 'manage', label: t('view.manage'), side: 'bottom', delayMs: 500, portal },
-          h('button', {
-            type: 'button',
-            className: 'wsm-topicIconBtn',
-            'aria-label': t('view.manage'),
-            onClick: (event) => { event.stopPropagation(); onManage(group) },
-          }, h(IconEllipsisOutlineRegular, { size: 14 }))),
       ]
       return h('div', {
-        className: 'wsm-topicGroupRow',
+        className: `wsm-topicGroupRow${menuOpen ? ' wsm-menuOpen' : ''}`,
+        'data-current': containsCurrent ? 'true' : undefined,
+        'data-drop-active': dropActive ? 'true' : undefined,
         role: 'treeitem',
         'aria-expanded': expanded,
         onClick: onToggle,
+        onDragOver: (event) => {
+          if (event.dataTransfer?.types?.includes(SESSION_GROUP_DRAG_TYPE)) {
+            event.preventDefault()
+            event.dataTransfer.dropEffect = 'move'
+            onDragOverTarget?.()
+          }
+        },
+        onDragLeave: (event) => {
+          if (event.currentTarget.contains(event.relatedTarget)) return
+          onDragLeave?.()
+        },
+        onDrop: (event) => {
+          if (!event.dataTransfer?.types?.includes(SESSION_GROUP_DRAG_TYPE)) return
+          event.preventDefault()
+          event.stopPropagation()
+          onDropSession(event.dataTransfer.getData(SESSION_GROUP_DRAG_TYPE))
+        },
+        ...getTriggerProps(menuTarget, undefined, menuOpener),
       }, [
         h('span', {
           key: 'chevron', className: 'wsm-topicChevron',
-        }, expanded
-          ? h(IconChevronDownOutlineRegular, { size: 12 })
-          : h(IconChevronRightOutlineRegular, { size: 12 })),
-        h(IconLayersOutlineRegular, { key: 'icon', size: 14 }),
+        }, h(IconTriangleRightFillRegular, {
+          size: 14,
+          className: expanded ? 'wsm-topicArrow wsm-topicArrowOpen' : 'wsm-topicArrow',
+        })),
+        h(IconLayersOutlineRegular, {
+          key: 'icon',
+          size: 14,
+          className: 'wsm-topicGroupIcon',
+        }),
         h('span', { key: 'name', className: 'wsm-topicGroupName' }, group.name),
-        h('span', { key: 'count', className: 'wsm-topicCount' }, `${group.sessionIds.length}`),
         h('span', { key: 'actions', className: 'wsm-topicGroupActions' }, actions),
       ])
+    }
+
+    /**
+     * Locate the shipped browsing region's list seat while the sidebar is
+     * wide, mark its root, and remove the marks when the sidebar folds or the
+     * topic view unmounts. The header above the seat is never marked, moved,
+     * or replicated.
+     */
+    function useTopicListArea(active) {
+      const [target, setTarget] = useState(null)
+      useEffect(() => {
+        if (!active) {
+          setTarget(null)
+          return undefined
+        }
+        let current = null
+        let scheduled = 0
+        // The list seat is always mounted, wide or rail — only a wide region
+        // draws a native list body inside it. Requiring a non-host child keeps
+        // the topic tree from showing in the collapsed rail.
+        const nativeBody = (area) => [...area.children].some(child => !child.classList.contains('wsm-topicHost'))
+        const find = () => {
+          const area = document.querySelector('[data-sidebar-list-area]')
+          if (area === null || area.closest('[data-sidebar-scrollport]') === null) return null
+          return nativeBody(area) ? area : null
+        }
+        const scan = () => {
+          const next = find()
+          if (next === current && (next === null || next.isConnected)) return
+          if (current !== null) {
+            current.removeAttribute('data-wsm-topic')
+            current.parentElement?.removeAttribute('data-wsm-topic-root')
+          }
+          current = next
+          if (current !== null) {
+            current.setAttribute('data-wsm-topic', 'true')
+            current.parentElement?.setAttribute('data-wsm-topic-root', 'true')
+          }
+          setTarget(current)
+        }
+        scan()
+        // Body-wide childList notices include chat streaming; coalesce them to
+        // one scan per frame so a busy transcript never costs a query per tick.
+        const schedule = () => {
+          if (scheduled !== 0) return
+          scheduled = window.requestAnimationFrame(() => {
+            scheduled = 0
+            scan()
+          })
+        }
+        const observer = new MutationObserver(schedule)
+        observer.observe(document.body, { childList: true, subtree: true })
+        return () => {
+          observer.disconnect()
+          if (scheduled !== 0) window.cancelAnimationFrame(scheduled)
+          if (current !== null) {
+            current.removeAttribute('data-wsm-topic')
+            current.parentElement?.removeAttribute('data-wsm-topic-root')
+          }
+        }
+      }, [active])
+      return target
+    }
+
+    /**
+     * Host of the topic tree, mounted in the frame-wide overlay slot so it
+     * survives sidebar re-renders, and portaled into the shipped list seat
+     * only while topic mode is on. The native header and its three controls
+     * are never replaced.
+     */
+    function TopicHost({ useMode, useContextMenu, useSessions, useWorkspaces, useSessionStatus, useMenuFacts, useHostInfo, usePanelInfo, groups, actions, notify, onFallback, t }) {
+      const mode = useMode(state => state)
+      const contextMenu = useContextMenu()
+      const menuFacts = useMenuFacts(state => state)
+      const home = useHostInfo(info => info.home)
+      // A central panel (settings, documents, …) takes the main view off the
+      // conversation; the shipped browser then clears its row highlight.
+      const readPanelInfo = typeof usePanelInfo === 'function' ? usePanelInfo : () => false
+      const panelActive = readPanelInfo(info => info.activePanelId !== null)
+      const portalAvailable = typeof ReactDOM?.createPortal === 'function'
+      // Without a portal the host must not claim the seat: claiming it would
+      // hide the native body while nothing replaces it.
+      const target = useTopicListArea(mode === 'topic' && portalAvailable)
+      // Without a portal there is no way to render the topic tree, so leave
+      // topic mode rather than leaving the shipped body hidden behind it.
+      useEffect(() => {
+        if (mode !== 'topic' || portalAvailable) return undefined
+        onFallback?.()
+        return undefined
+      }, [mode, portalAvailable, onFallback])
+      // The switch must never end in silence: while topic mode is selected but
+      // the list seat cannot be claimed — the sidebar is folded to its rail, or
+      // the shipped list area renders nothing to replace — say so once per
+      // selection. A folded rail is transient and keeps the mode; a missing
+      // list seat is not, so switch to the shipped WorkSpace view instead.
+      useEffect(() => {
+        if (mode !== 'topic') return undefined
+        const timer = window.setTimeout(() => {
+          if (document.querySelector('[data-wsm-topic]') !== null) return
+          const area = document.querySelector('[data-sidebar-list-area]')
+          // No list seat at all while the sidebar is itself not on screen is
+          // a transient boot/fold state, not a broken topic view.
+          if (area === null
+            && document.querySelector('[data-sidebar-scrollport]') === null) {
+            notify(t('notice.topicRail'))
+            return
+          }
+          if (area !== null && area.closest('[data-sidebar-scrollport]') === null) {
+            notify(t('notice.topicRail'))
+            return
+          }
+          if (typeof onFallback === 'function') onFallback(undefined, 'notice.topicNoSeat')
+          else notify(t('notice.topicNoSeat'))
+        }, 1500)
+        return () => { window.clearTimeout(timer) }
+      }, [mode, target, t, onFallback])
+      if (mode !== 'topic' || target === null || !portalAvailable) return null
+      // The guard wraps the portal too: a portal that cannot render into the
+      // shipped seat must switch back to the native view rather than retire
+      // this overlay entry and leave the seat blank.
+      return h(TopicGuard, {
+        onCrash: (message) => {
+          if (typeof onFallback === 'function') onFallback(message)
+          else notify(`${t('error.topicCrashed')} — ${message}`)
+        },
+      }, h(TopicPortal, { target },
+        h('div', { className: 'wsm-topicHost' },
+          h(TopicView, {
+            useSessions,
+            useWorkspaces,
+            useSessionStatus,
+            panelActive,
+            menuFacts,
+            home,
+            getTriggerProps: contextMenu?.getTriggerProps ?? (() => ({})),
+            groups,
+            actions,
+            notify,
+            t,
+          }))),
+      )
     }
 
     /**
@@ -730,10 +1766,16 @@ window.__ModuleLoader__.load({
      * switch or reload re-derives them.
      */
     function TopicView(props) {
-      const { wide, useSessions, useWorkspaces, useSessionStatus, useSectionScroller, getTriggerProps, groups, actions, onModePick, t } = props
+      const { useSessions, useWorkspaces, useSessionStatus, panelActive, menuFacts, home, getTriggerProps, groups, actions, notify, t } = props
       const list = useSessions(state => state)
       const workspacesState = useWorkspaces(state => state)
       const statusMap = useSessionStatus(state => state)
+      // Defensive shapes: a moved host surface must degrade this view, not crash
+      // the slot entry (the runner retires a crashed entry for the page).
+      const byId = list?.byId ?? {}
+      const workspaceItems = workspacesState?.items ?? []
+      const archivedIds = workspacesState?.archivedSessionIds
+      const statusOf = (sessionId) => typeof statusMap?.get === 'function' ? statusMap.get(sessionId) : undefined
       // Subscribe, not just read: group adds, renames, and deletes must
       // re-render this view even when no session moved.
       const groupsState = useSyncExternalStore(
@@ -741,39 +1783,276 @@ window.__ModuleLoader__.load({
         groups.store.getSnapshot,
       )
       const [now, setNow] = useState(() => Date.now())
-      const [menuOpen, setMenuOpen] = useState(false)
       const [collapsed, setCollapsed] = useState(() => new Set())
+      /**
+       * Browser-local overflow watermarks, one per group (or per workspace's
+       * ungrouped list). Like the shipped browser these are not persisted and
+       * reset when their owner folds; a missing key means
+       * TOPIC_SESSION_WATERMARK_BASE.
+       */
+      const [sessionWatermarks, setSessionWatermarks] = useState({})
+      /** Session row being dragged, and the drop target group row currently under it. */
+      const [draggingSessionId, setDraggingSessionId] = useState(undefined)
+      const [dropGroupId, setDropGroupId] = useState(undefined)
+      const [dropWorkspaceId, setDropWorkspaceId] = useState(undefined)
+      const draggingSessionRef = useRef(undefined)
+      const setDragging = (id) => {
+        draggingSessionRef.current = id
+        setDraggingSessionId(id)
+      }
+      const endDrag = () => {
+        draggingSessionRef.current = undefined
+        setDraggingSessionId(undefined)
+        setDropGroupId(undefined)
+        setDropWorkspaceId(undefined)
+      }
+      /**
+       * Move one Session into a group (or back to its Workspace's ungrouped area)
+       * after a drag. The Host moves a Session out of its old group atomically;
+       * dropping onto the Workspace header removes it from every group in that
+       * Workspace.
+       */
+      const dropSessionIntoGroup = (group, sessionId) => {
+        endDrag()
+        if (sessionId === undefined || group.workspaceId !== workspaceOfSessionId(sessionId)) return
+        if (group.sessionIds.includes(sessionId)) return
+        actions.moveSessionToGroup(group, sessionId)
+      }
+      const dropSessionIntoWorkspace = (workspace, sessionId) => {
+        endDrag()
+        if (sessionId === undefined || !workspace.sessionIds.includes(sessionId)) return
+        actions.removeSessionFromGroups(sessionId)
+      }
+      const workspaceOfSessionId = (sessionId) => {
+        const group = groupsState.groups.find(entry => entry.sessionIds.includes(sessionId))
+        return group?.workspaceId ?? workspaceItems.find(workspace => workspace.sessionIds.includes(sessionId))?.workspaceId
+      }
+      /** Flip one workspace between folded and open. */
+      const toggleCollapse = (id) => {
+        const willCollapse = !collapsed.has(id)
+        setCollapsed((previous) => {
+          const next = new Set(previous)
+          if (next.has(id)) next.delete(id)
+          else next.add(id)
+          return next
+        })
+        if (willCollapse) clearWatermarksForKey(id)
+      }
+      /** Drop every stored watermark whose group belongs to this workspace. */
+      const clearWatermarksForKey = (workspaceId) => {
+        setSessionWatermarks((previous) => {
+          const next = {}
+          for (const [key, value] of Object.entries(previous)) {
+            if (key === `${workspaceId}:ungrouped`) continue
+            if (groupsState.groups.some(group => group.id === key && group.workspaceId === workspaceId)) continue
+            next[key] = value
+          }
+          return next
+        })
+      }
+      /** Drop the watermarks of one group and every group nested under it. */
+      const clearWatermarksForSubtree = (groupId) => {
+        const ids = new Set([groupId])
+        const visit = (id) => {
+          for (const child of childrenOf(id)) {
+            if (ids.has(child.id)) continue
+            ids.add(child.id)
+            visit(child.id)
+          }
+        }
+        visit(groupId)
+        setSessionWatermarks((previous) => {
+          const next = {}
+          for (const [key, value] of Object.entries(previous)) {
+            if (!ids.has(key)) next[key] = value
+          }
+          return next
+        })
+      }
       useEffect(() => {
         const timer = setInterval(() => { setNow(Date.now()) }, 30_000)
         return () => { clearInterval(timer) }
       }, [])
-      // Groups of one workspace, document order (the document keeps creation order).
+      // Top-level groups of one workspace, document order; nested groups hang
+      // off their parent through `childrenOf` instead.
       const sections = useMemo(() => {
         const byWorkspace = new Map()
         for (const group of groupsState.groups) {
+          if (group.parentId !== undefined) continue
           const bucket = byWorkspace.get(group.workspaceId)
           if (bucket === undefined) byWorkspace.set(group.workspaceId, [group])
           else bucket.push(group)
         }
         return byWorkspace
       }, [groupsState.groups])
-      const { bindScrollerRef } = useSectionScroller()
-      const currentId = useMemo(() => {
-        for (const row of Object.values(list.byId)) {
-          if ((row.retainedBy?.mainView ?? 0) > 0) return row.id
+      /** Child groups of one group, in document order. */
+      const childrenOf = useMemo(() => {
+        const byParent = new Map()
+        for (const group of groupsState.groups) {
+          const key = group.parentId ?? undefined
+          const bucket = byParent.get(key)
+          if (bucket === undefined) byParent.set(key, [group])
+          else bucket.push(group)
         }
-        return undefined
-      }, [list.byId])
+        return parentId => byParent.get(parentId) ?? []
+      }, [groupsState.groups])
+      // Sessions of each workspace that no group claims. They are listed
+      // directly at the workspace's outer level (with no heading of their
+      // own), so this view lists every session of the workspace even before
+      // any group exists. A session claimed only by a group of a stale
+      // (unregistered) workspace still counts as ungrouped here.
+      const ungrouped = useMemo(() => {
+        const byWorkspace = new Map()
+        for (const workspace of workspaceItems) {
+          const taken = new Set(
+            // Every group of the workspace counts, nested or not: the
+            // ungrouped list holds only sessions no level of any tree claims.
+            groupsState.groups.flatMap(group => group.workspaceId === workspace.workspaceId
+              ? group.sessionIds
+              : []),
+          )
+          const rest = workspace.sessionIds.filter(sessionId =>
+            !taken.has(sessionId) && byId[sessionId] !== undefined)
+          if (rest.length > 0) byWorkspace.set(workspace.workspaceId, rest)
+        }
+        return byWorkspace
+      }, [groupsState.groups, workspaceItems, byId])
+      // The row representing the viewed Session, resolved like the shipped
+      // browser: `mainView` retention marks it, a subagent or side Session
+      // highlights its nearest ordinary ancestor row instead, and an open
+      // central panel leaves no row selected.
+      const currentId = useMemo(() => {
+        if (panelActive) return undefined
+        let session = Object.values(byId).find(row => (row.retainedBy?.mainView ?? 0) > 0)
+        const seen = new Set()
+        while ((session?.origin === 'subagent' || session?.origin === 'side')
+          && session.parentId !== undefined && !seen.has(session.id)) {
+          seen.add(session.id)
+          const parent = byId[session.parentId]
+          if (parent === undefined) break
+          session = parent
+        }
+        return session?.id
+      }, [byId, panelActive])
+      // The group holding the viewed Session, plus every ancestor group, so
+      // each level's layer glyph along its path turns the active blue (even
+      // while a collapsed group hides the Session row itself).
+      const currentGroupIds = useMemo(() => {
+        const ids = new Set()
+        if (currentId === undefined) return ids
+        const byGroupId = new Map(groupsState.groups.map(group => [group.id, group]))
+        let cursor = groupsState.groups.find(group => group.sessionIds.includes(currentId))
+        while (cursor !== undefined && !ids.has(cursor.id)) {
+          ids.add(cursor.id)
+          cursor = cursor.parentId === undefined ? undefined : byGroupId.get(cursor.parentId)
+        }
+        return ids
+      }, [groupsState.groups, currentId])
       const archivedSet = useMemo(
-        () => new Set(workspacesState.archivedSessionIds ?? []),
-        [workspacesState.archivedSessionIds],
+        () => new Set(archivedIds ?? []),
+        [archivedIds],
       )
-      if (!wide) return null
-
+      // A blank Session (created but never sent) is only a draft: the list must
+      // not gain a row the moment the button is clicked. Show a Session only
+      // once it is an established conversation (its first message was sent),
+      // so leaving an unsent draft by switching focus never leaves a ghost row
+      // behind.
+      const visibleTopicSessionIds = (sessionIds) => sessionIds.filter((sessionId) => {
+        const summary = byId[sessionId]
+        if (summary === undefined) return false
+        return summary.blank !== true
+      })
+      // Sessions that may never fold away: work still in progress (including
+      // a running subagent child), a request waiting for the user, a
+      // completion the user has not acknowledged yet, and the viewed Session.
+      // Same predicate as the shipped browser's required watermark, applied
+      // without its automatic row cap so a deep attention row cannot hide.
+      const runningChildCount = (sessionId) => {
+        const catalog = list?.projectionsBySession?.[sessionId]?.values?.subagentCatalog
+        if (!Array.isArray(catalog)) return 0
+        let count = 0
+        for (const child of catalog) {
+          if (child?.id === undefined) continue
+          const childStatus = statusOf(child.id)
+          if ((childStatus?.running ?? byId[child.id]?.running) === true) count += 1
+        }
+        return count
+      }
+      const attentionIds = useMemo(() => {
+        const ids = new Set()
+        for (const sessionId of new Set([
+          ...Object.keys(byId),
+          ...(typeof statusMap?.keys === 'function' ? statusMap.keys() : []),
+        ])) {
+          const status = statusOf(sessionId)
+          const running = status?.running ?? byId[sessionId]?.running
+          if (running === true
+            || runningChildCount(sessionId) > 0
+            || status?.pendingInteraction !== undefined
+            || status?.completionUnread === true) {
+            ids.add(sessionId)
+          }
+        }
+        if (currentId !== undefined) ids.add(currentId)
+        return ids
+      }, [statusMap, byId, list, currentId])
+      /**
+       * Render one group's Session list the way the shipped browser folds:
+       * a watermark starts at five non-blank rows, rises to cover every
+       * attention-bearing (and viewed) row, grows by ten on each Show more,
+       * and only offers "Show less" after the list has been expanded.
+       */
+      const foldSessions = (sessionIds, key) => {
+        const visibleIds = visibleTopicSessionIds(sessionIds)
+        const isBlank = (sessionId) => byId[sessionId]?.blank === true
+        const required = requiredTopicWatermark(visibleIds, attentionIds, isBlank)
+        const stored = sessionWatermarks[key] ?? TOPIC_SESSION_WATERMARK_BASE
+        const watermark = Math.max(TOPIC_SESSION_WATERMARK_BASE, stored, required)
+        // Like the shipped browser, raising the watermark for an attention
+        // row is monotonic: it does not drop back when the run or reminder
+        // ends, so the rows stay in place until Show less or a fold resets it.
+        if (required > Math.max(TOPIC_SESSION_WATERMARK_BASE, stored)) {
+          setSessionWatermarks(previous => ({
+            ...previous,
+            [key]: Math.max(previous[key] ?? TOPIC_SESSION_WATERMARK_BASE, required),
+          }))
+        }
+        const { rows, hidden } = topicWatermarkRows(visibleIds, watermark, isBlank)
+        const visibleSessions = rows.flatMap(sessionId => (byId[sessionId] === undefined ? [] : [renderSession(sessionId)]))
+        const baseline = topicWatermarkRows(visibleIds, Math.max(TOPIC_SESSION_WATERMARK_BASE, required), isBlank)
+        if (baseline.hidden.length === 0) return visibleSessions
+        // Like the shipped browser: the row exists whenever the default height
+        // would hide something, and says "Show less" once nothing is hidden.
+        const allShown = hidden.length === 0
+        const button = h('button', {
+          key: 'overflow',
+          type: 'button',
+          className: 'wsm-topicOverflowButton',
+          'aria-expanded': allShown,
+          onClick: () => {
+            if (allShown) {
+              setSessionWatermarks((previous) => {
+                const next = { ...previous }
+                delete next[key]
+                return next
+              })
+              return
+            }
+            setSessionWatermarks(previous => ({
+              ...previous,
+              [key]: (hidden.length <= TOPIC_SESSION_WATERMARK_BASE
+                ? Number.POSITIVE_INFINITY
+                : watermark + TOPIC_SESSION_WATERMARK_STEP),
+            }))
+          },
+        }, allShown ? t('topic.sessions.collapse') : t('topic.sessions.expand', { n: hidden.length }))
+        return [...visibleSessions, button]
+      }
       const renderSession = (sessionId) => {
-        const summary = list.byId[sessionId]
+        const summary = byId[sessionId]
         if (summary === undefined) return null
-        const status = statusMap.get(sessionId)
+        if (summary.blank === true) return null
+        const status = statusOf(sessionId)
         const row = {
           id: sessionId,
           title: summary.title || summary.displayTitle,
@@ -789,8 +2068,21 @@ window.__ModuleLoader__.load({
           key: sessionId,
           row,
           selected: sessionId === currentId,
-          onOpen: actions.openSession,
+          dragging: draggingSessionId === sessionId,
+          onDragStart: (id) => { setDragging(id) },
+          onDragEnd: endDrag,
+          // Archived rows are not openable, exactly like the shipped row: say
+          // so instead of silently selecting a hidden Session.
+          onOpen: (id) => {
+            if (archivedSet.has(id)) {
+              if (typeof notify === 'function') notify(t('topic.archivedHint'))
+              return
+            }
+            actions.openSession(id)
+          },
           getTriggerProps,
+          toggleMenu: menuFacts.toggleMenu,
+          useOpener: menuFacts.useOpener,
           now,
           t,
         })
@@ -801,122 +2093,126 @@ window.__ModuleLoader__.load({
         return h('div', { key: group.id, role: 'none' }, [
           h(TopicGroupRow, {
             key: 'head', group, expanded,
-            onToggle: () => { actions.setGroupExpanded(group.id, !expanded) },
+            containsCurrent: currentGroupIds.has(group.id),
+            dropActive: dropGroupId === group.id,
+            onToggle: () => {
+              if (expanded) clearWatermarksForSubtree(group.id)
+              actions.setGroupExpanded(group.id, !expanded)
+            },
             onNewSession: (entry) => { void actions.startSessionInGroup(entry) },
-            onManage: (entry) => { actions.openDialog({ kind: 'manage', workspaceId: entry.workspaceId }) },
+            onDragOverTarget: () => {
+              if (draggingSessionRef.current !== undefined) setDropGroupId(group.id)
+            },
+            onDragLeave: () => {
+              setDropGroupId(current => (current === group.id ? undefined : current))
+            },
+            onDropSession: (id) => {
+              if (id === undefined || id === '') return
+              dropSessionIntoGroup(group, id)
+            },
+            getTriggerProps,
+            menuOpener: `wsm-group-menu:${group.id}`,
+            useOpener: menuFacts.useOpener,
             t,
           }),
-          expanded ? h('div', { key: 'body', role: 'group' },
-            group.sessionIds.length === 0
-              ? h('div', { className: 'wsm-topicEmpty' }, t('view.groupEmpty'))
-              : group.sessionIds.map(renderSession)) : null,
+          expanded ? h('div', { key: 'body', className: 'wsm-topicGroupBody', role: 'group' }, [
+            // Same-level ordering: subgroups are groups and always sit above
+            // the group's own Session rows.
+            childrenOf(group.id).length === 0
+              ? null
+              : h('div', { key: 'subgroups', className: 'wsm-topicSubgroupList', role: 'group' },
+                childrenOf(group.id).map(renderGroup)),
+            foldSessions(group.sessionIds, group.id),
+          ]) : null,
         ])
       }
 
-      const viewItems = [
-        { type: 'label', id: 'group-by', text: t('view.menu') },
-        { id: 'topic', label: t('view.topic') },
-        { id: 'workspace', label: t('view.workspace') },
-        { id: 'workspace-tree', label: t('view.workspaceTree') },
-        { id: 'flat', label: t('view.flat') },
-      ]
+      /** New Session inside one Workspace through the shipped service. */
+      const createInWorkspace = (workspaceId) => {
+        if (actions.createSessionInWorkspace === undefined) {
+          notify(t('error.create'))
+          return
+        }
+        actions.createSessionInWorkspace(workspaceId)
+      }
 
+      /**
+       * Sessions of one workspace that no group claims, listed directly under
+       * that workspace with no heading. The node disappears while there is
+       * nothing to list.
+       */
+      const renderUngrouped = (workspace) => {
+        const sessionIds = visibleTopicSessionIds(ungrouped.get(workspace.workspaceId) ?? [])
+        if (sessionIds.length === 0) return null
+        return h('div', { key: 'ungrouped', role: 'group' },
+          foldSessions(sessionIds, `${workspace.workspaceId}:ungrouped`))
+      }
+
+      // Only the body is rendered here. The shipped section header (title,
+      // search, view options, add workspace) stays mounted above this host;
+      // entering and leaving topic mode never redraws or replaces it.
       return h('div', { className: 'wsm-topicRoot' },
-        h('div', { key: 'head', className: 'wsm-topicHeader' }, [
-          h('span', { key: 'title', className: 'wsm-topicHeaderTitle' }, t('topic.title')),
-          h(Menu, {
-            key: 'menu',
-            open: menuOpen,
-            onClose: () => { setMenuOpen(false) },
-            items: viewItems,
-            selectedIds: ['topic'],
-            onSelect: (id) => {
-              setMenuOpen(false)
-              if (id === 'topic') return
-              onModePick(id)
+        workspaceItems.map(workspace => h('div', {
+          key: workspace.workspaceId, className: 'wsm-topicWorkspace', role: 'none',
+        }, [
+          h(TopicWorkspaceRow, {
+            key: 'head',
+            workspace,
+            collapsed: collapsed.has(workspace.workspaceId),
+            containsCurrent: workspace.sessionIds.includes(currentId),
+            onToggle: () => { toggleCollapse(workspace.workspaceId) },
+            onCreate: () => { createInWorkspace(workspace.workspaceId) },
+            dropActive: dropWorkspaceId === workspace.workspaceId,
+            onDragOverTarget: () => {
+              if (draggingSessionRef.current !== undefined) {
+                setDropWorkspaceId(workspace.workspaceId)
+                setDropGroupId(undefined)
+              }
             },
-            align: 'end',
-            dense: true,
-            anchor: h(Tooltip, { label: t('view.menu'), side: 'bottom', delayMs: 500, portal },
-              h('button', {
-                type: 'button',
-                className: 'wsm-topicIconBtn',
-                'aria-label': t('view.menu'),
-                onClick: () => { setMenuOpen(open => !open) },
-              }, h(IconEllipsisOutlineRegular, { size: 14 }))),
+            onDragLeave: () => {
+              setDropWorkspaceId(current => (current === workspace.workspaceId ? undefined : current))
+            },
+            onDropSession: (id) => {
+              if (id === undefined || id === '') return
+              dropSessionIntoWorkspace(workspace, id)
+            },
+            newShortcut: menuFacts.newShortcut,
+            home,
+            getTriggerProps,
+            toggleMenu: menuFacts.toggleMenu,
+            useOpener: menuFacts.useOpener,
+            useWorkspaceAccess: menuFacts.useWorkspaceAccess,
+            t,
           }),
-        ]),
-        h('div', { key: 'body', className: 'wsm-topicScroller', ref: bindScrollerRef },
-          workspacesState.items.map(workspace => h('div', {
-            key: workspace.workspaceId, className: 'wsm-topicWorkspace', role: 'none',
-          }, [
-            h('div', {
-              key: 'head',
-              className: 'wsm-topicWorkspaceRow',
-              'data-current': workspace.sessionIds.includes(currentId) ? 'true' : undefined,
-              onClick: () => {
-                setCollapsed((previous) => {
-                  const next = new Set(previous)
-                  if (next.has(workspace.workspaceId)) next.delete(workspace.workspaceId)
-                  else next.add(workspace.workspaceId)
-                  return next
-                })
-              },
-            }, [
-              h('span', { key: 'chevron', className: 'wsm-topicChevron' },
-                collapsed.has(workspace.workspaceId)
-                  ? h(IconChevronRightOutlineRegular, { size: 12 })
-                  : h(IconChevronDownOutlineRegular, { size: 12 })),
-              h(IconFolderOpenRegular, { key: 'icon', size: 14 }),
-              h('span', { key: 'name', className: 'wsm-topicWorkspaceName' }, workspace.title),
-            ]),
-            collapsed.has(workspace.workspaceId) ? null : h('div', { key: 'groups', role: 'group' },
-              (sections.get(workspace.workspaceId) ?? []).map(renderGroup)),
-          ]))),
-      )
-    }
-
-    /* -------------------------------------------------------- row decoration */
-
-    /**
-     * The trailing group glyph on a grouped Session row. The shipped row renders
-     * this seat after its time label and hides it while hovered; the hover card
-     * names the group, so the glyph stays a quiet mark.
-     */
-    function GroupTrailingBadge({ sessionId, useGroups, t }) {
-      const groupsState = useGroups(state => state)
-      const group = groupsState.groups.find(entry => entry.sessionIds.includes(sessionId))
-      if (group === undefined) return null
-      return h('span', {
-        className: 'wsm-trailingBadge',
-        role: 'img',
-        'aria-label': t('hover.group', { name: group.name }),
-      }, h(IconLayersOutlineRegular, { size: 12 }))
-    }
-
-    /** The hover-card section naming a grouped Session's group. */
-    function GroupHoverSection({ sessionId, useGroups, t }) {
-      const groupsState = useGroups(state => state)
-      const group = groupsState.groups.find(entry => entry.sessionIds.includes(sessionId))
-      if (group === undefined) return null
-      return h('div', { className: 'wsm-hoverMeta' }, [
-        h(IconLayersOutlineRegular, { key: 'icon', size: 12 }),
-        h('span', { key: 'text' }, t('hover.group', { name: group.name })),
-      ])
+          collapsed.has(workspace.workspaceId) ? null : h('div', { key: 'groups', role: 'group' }, [
+            ...(sections.get(workspace.workspaceId) ?? []).map(renderGroup),
+            renderUngrouped(workspace),
+          ]),
+        ])))
     }
 
     return {
       name: '@local/dsh-workspace-magic',
-      inject: ['slots', 'locale', 'contextMenus', 'sessions', 'workspaces', 'uiWorkspace'],
+      inject: ['slots', 'locale', 'contextMenus', 'sessions', 'workspaces', 'uiWorkspace', 'shortcuts', 'remoteAccess'],
       apply(ctx) {
         ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'workspace-magic: dictionaries')
         const t = ctx.locale.bind(NS)
         const groups = createGroupsSource()
         const dialogStore = createStore(null)
         const noticeStore = createStore(null)
+        const noticeQueue = []
         let noticeSeq = 0
+        let compatAnnounced = false
 
-        const notify = (text) => { noticeStore.set({ text, seq: ++noticeSeq }) }
+        const notify = (text) => {
+          const notice = { text, seq: ++noticeSeq }
+          if (noticeStore.getSnapshot() === null) noticeStore.set(notice)
+          else noticeQueue.push(notice)
+        }
+        /** Retire the displayed notice and immediately show the next queued one. */
+        const dismissNotice = () => {
+          noticeStore.set(noticeQueue.shift() ?? null)
+        }
         const openDialog = (request) => { dialogStore.set({ ...request, nonce: ++noticeSeq }) }
         const closeDialog = () => { dialogStore.set(null) }
 
@@ -936,6 +2232,20 @@ window.__ModuleLoader__.load({
             : error instanceof Error ? error.message : String(error)
           notify(`${t('error.load')} — ${message}`)
         })
+        // The open `>=` version gate admits every future release, so a moved
+        // host surface can no longer refuse to load the plugin — it can only
+        // degrade one surface afterwards. While the running release differs
+        // from the one this build was adapted against, say so once per page:
+        // the user learns the plugin is riding in compatibility mode, and the
+        // nudge to adapt reaches the developer through them.
+        groups.setReady((value) => {
+          if (compatAnnounced) return
+          compatAnnounced = true
+          const running = typeof value?.dshVersion === 'string' ? value.dshVersion : ''
+          if (running !== '' && running !== ADAPTED_DSH_VERSION) {
+            notify(t('notice.compatMode', { version: running }))
+          }
+        })
         groups.load()
         ctx.on('connection/reset', () => {
           closeDialog()
@@ -945,7 +2255,7 @@ window.__ModuleLoader__.load({
         /** Persist one mutation and publish the returned document. */
         const mutate = async (op, payload) => {
           const value = await call(op, payload)
-          groups.store.set({ status: 'ready', groups: value.groups ?? [], message: '' })
+          groups.publish(value)
         }
 
         /** Wrap an operation so a failure becomes one notice instead of an unhandled rejection. */
@@ -956,6 +2266,8 @@ window.__ModuleLoader__.load({
             const message = error instanceof Error ? error.message : String(error)
             const code = error instanceof Error ? error.code : undefined
             if (code === 'duplicate-name') notify(t('error.duplicate'))
+            else if (code === 'too-deep') notify(t('error.tooDeep'))
+            else if (code === 'invalid-parent') notify(t('error.invalidParent'))
             else if (code === 'invalid-argument' && message.includes('must not be empty')) notify(t('error.name'))
             else notify(`${text} — ${message}`)
             throw error
@@ -966,15 +2278,36 @@ window.__ModuleLoader__.load({
         const attempt = (text, run) => { void report(text, run).catch(() => {}) }
 
         /**
-         * Open a new Session in one group and prefill its composer with the
-         * group prompt. Creation and group membership report separately, so a
-         * failed write never hides the Session that was already created.
+         * The ancestor chain of one group in the current document, root first,
+         * then the group itself. Each level keeps its own starter prompt, so
+         * this list is the order in which prompts concatenate.
+         */
+        const ancestorsOf = (groupId) => {
+          const state = groups.store.getSnapshot()
+          const byId = new Map(state.groups.map(group => [group.id, group]))
+          const chain = []
+          const seen = new Set()
+          let cursor = byId.get(groupId)
+          while (cursor !== undefined && !seen.has(cursor.id)) {
+            seen.add(cursor.id)
+            chain.unshift(cursor)
+            cursor = cursor.parentId === undefined ? undefined : byId.get(cursor.parentId)
+          }
+          return chain
+        }
+
+        /**
+         * Open a new Session in one group. The chain of prompts — every level
+         * of the group's ancestry, outermost first, with the group's own last
+         * — is handed to the Host as hidden context for that Session, so the
+         * composer stays empty and the prompt never appears in the transcript.
+         * Creation and group membership report separately, so a failed write
+         * never hides the Session that was already created.
          * @param {object} group - target group.
          */
         const startSessionInGroup = async (group) => {
           const uiWorkspace = ctx.get('uiWorkspace')
           const sessions = ctx.get('sessions')
-          const conversation = ctx.get('conversation')
           if (uiWorkspace === undefined || sessions === undefined) {
             notify(t('error.create'))
             return
@@ -989,40 +2322,226 @@ window.__ModuleLoader__.load({
             notify(`${t('error.create')} — ${error instanceof Error ? error.message : String(error)}`)
             return
           }
+          // Every level speaks: root-to-group order, each stored prompt kept
+          // verbatim, levels joined by one blank line. The Host snapshots this
+          // text for the Session; later edits to the group do not change it.
+          const prompt = ancestorsOf(group.id)
+            .map(entry => (typeof entry.prompt === 'string' ? entry.prompt : ''))
+            .filter(text => text.trim() !== '')
+            .join('\n\n')
+          try {
+            // Persist the hidden prompt before opening the Session, so the
+            // first message can never be sent without it.
+            await mutate('addSession', {
+              id: group.id,
+              sessionId,
+              ...(prompt.trim() === '' ? {} : { prompt }),
+            })
+          } catch (error) {
+            uiWorkspace.openSession(sessionId)
+            notify(`${t('error.group')} — ${error instanceof Error ? error.message : String(error)}`)
+            return
+          }
           uiWorkspace.openSession(sessionId)
-          const prompt = typeof group.prompt === 'string' ? group.prompt : ''
-          if (prompt.trim() !== '') {
-            if (conversation === undefined) {
-              notify(t('error.promptSkipped'))
-            } else {
+        }
+
+        /**
+         * Resolve one Intent for running an execution in a sidebar terminal:
+         * the Session to open, the sidebar service, and the terminal APIs.
+         * Every capability is optional so a deployment without the terminal
+         * controller degrades to a notice instead of throwing.
+         */
+        const terminalCapabilities = () => {
+          const uiWorkspace = ctx.get('uiWorkspace')
+          const sidebarRight = ctx.get('sidebarRight')
+          const webTerminals = ctx.get('webTerminals')
+          const sessions = ctx.get('sessions')
+          return {
+            uiWorkspace,
+            sidebarRight,
+            webTerminals,
+            sessions,
+            available: uiWorkspace !== undefined && sessions !== undefined
+              && sidebarRight !== undefined && webTerminals !== undefined,
+          }
+        }
+
+        /**
+         * Run one execution in the sidebar terminal: open (or reuse) a
+         * Session for the execution's Workspace, open a sidebar terminal tab
+         * bound to it, and write the shell command once the terminal is
+         * ready. The command's full `cd <cwd> && <command>` line is sent so
+         * the working directory is exact even though the terminal itself
+         * starts in the Session's directory.
+         */
+        const runInTerminal = async (execution) => {
+          const caps = terminalCapabilities()
+          if (!caps.available) {
+            notify(t('exec.error.noTerminal'))
+            return
+          }
+          const { uiWorkspace, sessions, sidebarRight, webTerminals } = caps
+          let sessionId = sidebarRight.mounted?.getSnapshot?.()
+          if (sessionId === undefined) {
+            try {
+              sessionId = await sessions.create({ workspaceId: execution.workspaceId })
+              uiWorkspace.openSession(sessionId)
+            } catch (error) {
+              notify(`${t('exec.error')} — ${error instanceof Error ? error.message : String(error)}`)
+              return
+            }
+          }
+          // The right sidebar acts on the Session on screen; wait until the
+          // navigation has landed there before opening the terminal page.
+          const mountDeadline = Date.now() + 10_000
+          while (sidebarRight.mounted?.getSnapshot?.() !== sessionId && Date.now() < mountDeadline) {
+            await new Promise(resolve => setTimeout(resolve, 60))
+          }
+          if (sidebarRight.mounted?.getSnapshot?.() !== sessionId) {
+            notify(t('exec.error.terminalTab'))
+            return
+          }
+          const before = new Set((sidebarRight.tabsIn?.(sessionId) ?? []).map(tab => tab.id))
+          try {
+            // Opening a terminal page in the sidebar: the shipped provider
+            // creates it through `sidebar.right.pane.tab` and the terminal
+            // model allocates the process from the current Session.
+            sidebarRight.openTab('terminal')
+          } catch {
+            // A sidebar without a registered terminal kind cannot host it.
+            notify(t('exec.error.terminalTab'))
+            return
+          }
+          const hostPlatform = groups.store.getSnapshot().platform
+            ?? ctx.get('remote')?.$host?.platform
+            ?? (typeof navigator !== 'undefined' ? navigator.platform : '')
+          const windows = hostPlatform === 'win32' || /^win/i.test(hostPlatform)
+          // Wait for the new tab record to appear, then adopt its terminal
+          // model (the same key the sidebar provider uses) and write the
+          // command line once the terminal is running and writable.
+          let terminalTab
+          const tabDeadline = Date.now() + 3_000
+          while (terminalTab === undefined && Date.now() < tabDeadline) {
+            terminalTab = (sidebarRight.tabsIn?.(sessionId) ?? []).find(tab => tab.kind === 'terminal' && !before.has(tab.id))
+            if (terminalTab === undefined) await new Promise(resolve => setTimeout(resolve, 40))
+          }
+          if (terminalTab === undefined) {
+            notify(t('exec.error.terminalTab'))
+            return
+          }
+          const view = webTerminals.view(sessionId, terminalTab.id, terminalTab.contentId)
+          const deadline = Date.now() + 15_000
+          let sent = false
+          while (Date.now() < deadline && !sent) {
+            const state = view.state.getSnapshot()
+            if (state.phase === 'failed' || state.phase === 'closed') break
+            if (state.writable && state.info?.state === 'running') {
+              const shellName = String(state.info?.shell?.name ?? state.info?.shell?.path ?? '')
+              const powershell = /pwsh|powershell/i.test(shellName)
+              const command = execution.command.replace(/\r?\n/g, '\r')
+              let line
+              if (windows && powershell) {
+                line = `Set-Location -LiteralPath '${execution.cwd.replace(/'/g, "''")}'; ${command}`
+              } else if (windows) {
+                line = `cd /d "${execution.cwd}" && ${command}`
+              } else {
+                line = `cd '${execution.cwd.replace(/'/g, "'\\''")}' && ${command}`
+              }
+              view.write(`${line}\r`)
+              sent = true
+              break
+            }
+            await new Promise(resolve => setTimeout(resolve, 80))
+          }
+          if (!sent) {
+            notify(t('exec.error.terminalTimeout'))
+            return
+          }
+          notify(t('exec.started', { name: execution.name }))
+        }
+
+        /** Pending background runs whose completion still needs a notice. */
+        const pendingRuns = new Map()
+        ctx.effect(() => () => { pendingRuns.clear() }, 'workspace-magic: background runs')
+        /** Poll one Host run until it settles, then announce completion once. */
+        const watchBackgroundRun = (execution, run) => {
+          if (run === undefined || run.id === undefined) return
+          if (pendingRuns.has(run.id)) return
+          notify(t('exec.running', { name: execution.name }))
+          let failures = 0
+          const poll = async () => {
+            while (pendingRuns.has(run.id)) {
+              await new Promise(resolve => setTimeout(resolve, 700))
+              let latest
               try {
-                await sessions.using(sessionId, { source: 'workspaceOperation' }, (reference) => {
-                  conversation.input.requestDraftInitialization(reference.binding, {
-                    prompt,
-                    whenDraftExists: 'replace',
-                  })
-                })
+                const value = await call('executionRun', { runId: run.id })
+                latest = value.run
+                failures = 0
               } catch (error) {
-                notify(`${t('error.promptSkipped')} — ${error instanceof Error ? error.message : String(error)}`)
+                const code = error instanceof Error ? error.code : undefined
+                if (code === 'not-found') {
+                  pendingRuns.delete(run.id)
+                  notify(t('exec.done.failed', { name: execution.name, detail: '' }))
+                  return
+                }
+                failures += 1
+                if (failures >= 60) {
+                  pendingRuns.delete(run.id)
+                  notify(t('exec.done.failed', { name: execution.name, detail: '' }))
+                  return
+                }
+                continue
+              }
+              if (latest === undefined || latest.status === 'running') continue
+              pendingRuns.delete(run.id)
+              if (latest.status === 'completed') {
+                notify(t('exec.done.ok', { name: execution.name }))
+              } else if (latest.exitCode !== null && latest.exitCode !== undefined) {
+                notify(t('exec.done.failedCode', { name: execution.name, code: latest.exitCode }))
+              } else if (latest.signal !== undefined) {
+                notify(t('exec.done.failedSignal', { name: execution.name, signal: latest.signal }))
+              } else {
+                notify(t('exec.done.failed', { name: execution.name, detail: latest.error ? ` — ${latest.error}` : '' }))
               }
             }
           }
-          try {
-            await mutate('addSession', { id: group.id, sessionId })
-            notify(t('notice.newSession', { name: group.name }))
-          } catch (error) {
-            notify(`${t('error.group')} — ${error instanceof Error ? error.message : String(error)}`)
+          pendingRuns.set(run.id, true)
+          void poll()
+        }
+
+        /** Run one execution in its chosen mode. */
+        const runExecution = (execution) => {
+          if (execution === undefined) return
+          if (execution.mode !== 'background') {
+            void runInTerminal(execution)
+            return
           }
+          attempt(t('exec.error'), async () => {
+            const value = await call('runExecution', { id: execution.id })
+            groups.publish(value)
+            watchBackgroundRun(execution, value.run)
+          })
         }
 
         const actions = {
           closeDialog,
           openDialog,
           startSessionInGroup,
-          createGroup: (workspaceId, name, prompt, sessionId) => attempt(t('error.save'), async () => {
-            const value = await call('createGroup', { workspaceId, name, prompt })
-            groups.store.set({ status: 'ready', groups: value.groups ?? [], message: '' })
-            const created = (value.groups ?? []).find(group => group.workspaceId === workspaceId && group.name === name)
+          runExecution,
+          /**
+           * New Session in one Workspace through the shipped service, so the
+           * topic view's create behaves exactly like the shipped workspace
+           * row's button (blank reuse, draft handling, no reload).
+           */
+          createSessionInWorkspace: (workspaceId) => {
+            ctx.get('uiWorkspace')?.startSession(workspaceId, { clearPreviousDraft: false })
+          },
+          createGroup: (workspaceId, name, prompt, sessionId, parentId) => attempt(t('error.save'), async () => {
+            const value = await call('createGroup', { workspaceId, name, prompt, parentId })
+            groups.publish(value)
+            const created = (value.groups ?? []).find(group => group.workspaceId === workspaceId
+              && (group.parentId ?? undefined) === parentId
+              && group.name === name)
             closeDialog()
             notify(t('notice.created', { name: created?.name ?? name }))
             // The group exists at this point; a failed membership write must
@@ -1035,25 +2554,135 @@ window.__ModuleLoader__.load({
               }
             }
           }),
-          renameGroup: (id, name) => attempt(t('error.save'), async () => {
-            await mutate('renameGroup', { id, name })
+          openSession: (sessionId) => { ctx.get('uiWorkspace')?.openSession(sessionId) },
+          setGroupExpanded: (id, expanded) => attempt(t('error.save'), async () => {
+            await mutate('setExpanded', { id, expanded })
+          }),
+          editGroup: (id, name, prompt) => attempt(t('error.save'), async () => {
+            await mutate('editGroup', { id, name, prompt })
             closeDialog()
+            notify(t('notice.edited', { name }))
           }),
           deleteGroup: (id, name) => attempt(t('error.save'), async () => {
             await mutate('deleteGroup', { id })
             closeDialog()
             notify(t('notice.deleted', { name }))
           }),
-          setPrompt: (id, prompt, name) => attempt(t('error.save'), async () => {
-            await mutate('setPrompt', { id, prompt })
-            closeDialog()
-            notify(t('notice.promptSaved', { name }))
+          /** Drag-and-drop takes a Session from its current group into another. */
+          moveSessionToGroup: (group, sessionId) => attempt(t('error.save'), async () => {
+            await mutate('addSession', { id: group.id, sessionId })
+            notify(t('notice.moved', { name: group.name }))
           }),
-          addSession: (id, sessionId, name) => attempt(t('error.save'), async () => {
-            await mutate('addSession', { id, sessionId })
-            closeDialog()
-            notify(t('notice.moved', { name }))
+          /** Dropping a Session onto its Workspace header makes it ungrouped. */
+          removeSessionFromGroups: (sessionId) => attempt(t('error.save'), async () => {
+            const state = groups.store.getSnapshot()
+            const owner = state.groups.find(group => group.sessionIds.includes(sessionId))
+            if (owner === undefined) return
+            await mutate('removeSession', { id: owner.id, sessionId })
+            notify(t('notice.ungrouped'))
           }),
+          createExecution: (payload) => attempt(t('exec.error'), async () => {
+            const { returnToManage, workspaceTitle, manage, ...fields } = payload
+            const value = await call('createExecution', fields)
+            groups.publish(value)
+            if (returnToManage === true) {
+              openDialog({
+                kind: 'execution.manage',
+                workspaceId: payload.workspaceId,
+                groupId: payload.groupId,
+                workspaceTitle,
+                cwd: fields.cwd,
+                ...(manage === undefined ? {} : manage),
+              })
+            } else {
+              closeDialog()
+            }
+            notify(t('exec.created', { name: payload.name }))
+          }),
+          editExecution: (id, payload) => attempt(t('exec.error'), async () => {
+            const { returnToManage, manage, ...fields } = payload
+            const value = await call('editExecution', { id, ...fields })
+            groups.publish(value)
+            if (returnToManage === true && manage !== undefined) openDialog({ kind: 'execution.manage', ...manage })
+            else closeDialog()
+            notify(t('exec.edited', { name: fields.name }))
+          }),
+          deleteExecution: (execution) => attempt(t('exec.error'), async () => {
+            const { returnToManage, manage } = execution
+            const value = await call('deleteExecution', { id: execution.id })
+            groups.publish(value)
+            if (returnToManage === true && manage !== undefined) openDialog({ kind: 'execution.manage', ...manage })
+            else closeDialog()
+            notify(t('exec.deleted', { name: execution.name }))
+          }),
+        }
+
+        /* ------------------------------------------------------------ view mode */
+
+        /**
+         * The region's grouping mode, owned by this plugin because the
+         * shipped menu's list is fixed. `topic` is this plugin's own mode;
+         * every other value is the shipped browser's own and renders it.
+         * The mode also gates this plugin's context-menu rows: the
+         * group-creation entries appear only while the topic view is active.
+         */
+        const readMode = () => {
+          try {
+            return localStorage.getItem(VIEW_MODE_KEY) === 'workspace' ? 'workspace' : 'topic'
+          } catch {
+            // Storage can be unavailable (private mode); keep the default view.
+            return 'topic'
+          }
+        }
+        const modeStore = createStore(readMode())
+        /** Switch grouping mode and remember the explicit choice across reloads. */
+        const setMode = (mode) => {
+          modeStore.set(mode)
+          try {
+            localStorage.setItem(VIEW_MODE_KEY, mode === 'topic' ? 'topic' : 'workspace')
+          } catch {
+            // Storage can be unavailable (private mode); the mode still applies
+            // for this page load.
+          }
+        }
+        /**
+         * The shipped browser owns its own grouping store; switching only the
+         * plugin mode would reveal whatever grouping it had before. Its
+         * registration handle carries the very instance the browser reads
+         * (`create()` is pinned to it), so write "WorkSpace" there too. The
+         * store is found by its action, so a renamed persist key keeps the
+         * fallback working.
+         */
+        const selectNativeWorkspaceGrouping = () => {
+          try {
+            const entries = ctx.slots?.entries?.('sidebar.workspaces') ?? []
+            for (const entry of entries) {
+              const handle = entry?.store
+              if (typeof handle?.create !== 'function') continue
+              if (typeof handle?.spec?.actions?.setGroupBy !== 'function') continue
+              const instance = handle.create()
+              if (typeof instance?.actions?.setGroupBy === 'function') {
+                instance.actions.setGroupBy('workspace')
+                return true
+              }
+            }
+          } catch (error) {
+            console.warn('[wsm] 无法切回原生「按工作区」分组方式：', error)
+          }
+          return false
+        }
+        /**
+         * Leave the topic view for the shipped browser, landing on the plain
+         * "WorkSpace" grouping. Called from the host when the topic tree
+         * crashes or has no list seat to render into. The mode change is
+         * remembered, so a reload stays on the safe view.
+         */
+        const fallbackToWorkspace = (detail, notice = 'notice.topicFallback') => {
+          if (modeStore.getSnapshot() !== 'topic') return
+          selectNativeWorkspaceGrouping()
+          setMode('workspace')
+          if (typeof detail === 'string') notify(`${t('error.topicCrashed')} — ${detail}`)
+          else notify(t(notice))
         }
 
         /* ---------------------------------------------------------------- menu */
@@ -1061,32 +2690,73 @@ window.__ModuleLoader__.load({
         /** Observables that change what a menu resolves, owned by this plugin. */
         const menuSources = () => {
           const list = ctx.get('sessions')?.list
-          return list === undefined ? [groups.store, ctx.locale] : [groups.store, ctx.locale, list]
+          // The mode store is what makes the group-creation rows appear and
+          // disappear as the grouping mode switches, even mid-menu.
+          return list === undefined
+            ? [groups.store, ctx.locale, modeStore]
+            : [groups.store, ctx.locale, list, modeStore]
         }
 
-        // Creating and managing groups belong where the groups live, so the
-        // Workspace menu gains two rows and keeps every shipped row (rename,
-        // archive-all, delete, reveal).
+        // Creating a group belongs to the topic-grouping view: only there does
+        // the Workspace menu gain one row alongside every shipped row (rename,
+        // archive-all, delete, reveal). In the shipped grouping modes the
+        // contribution resolves to nothing, so the right-click menu is the
+        // shipped menu, unextended.
         ctx.effect(() => ctx.contextMenus.register({
           id: 'workspace-magic.groups',
           target: 'workspace',
           order: 150,
           observe: menuSources,
-          resolve: ({ workspaceId }) => [
-            {
-              id: 'new-group',
-              label: t('newGroup'),
-              icon: { key: 'workspace-magic.new-group' },
-              run: () => { openDialog({ kind: 'create', workspaceId }) },
-            },
-            {
-              id: 'manage-groups',
-              label: t('manage.menu'),
-              icon: { key: 'workspace-magic.group' },
-              run: () => { openDialog({ kind: 'manage', workspaceId }) },
-            },
-          ],
+          resolve: ({ workspaceId, path, displayTitle }) => {
+            if (modeStore.getSnapshot() !== 'topic') return []
+            const state = groups.store.getSnapshot()
+            // Workspace-level executions only: group-owned executions belong
+            // to their own group's menu and manager, never to the Workspace.
+            const executions = (state.executions ?? []).filter(entry => entry.workspaceId === workspaceId
+              && entry.groupId === undefined)
+            const rows = [
+              {
+                id: 'new-group',
+                label: t('newGroup'),
+                icon: { key: 'workspace-magic.new-group' },
+                run: () => { openDialog({ kind: 'create', workspaceId }) },
+              },
+              {
+                id: 'new-execution',
+                label: t('execMenu.new'),
+                icon: { key: 'workspace-magic.run' },
+                run: () => { openDialog({ kind: 'execution.create', workspaceId, cwd: path }) },
+              },
+            ]
+            if (executions.length > 0) {
+              rows.push({
+                id: 'manage-executions',
+                label: t('execMenu.manage'),
+                icon: { key: 'workspace-magic.manage' },
+                run: () => { openDialog({ kind: 'execution.manage', workspaceId, workspaceTitle: displayTitle, cwd: path }) },
+              })
+            }
+            if (executions.length > 0) {
+              rows.push({
+                id: 'run-execution',
+                label: t('execMenu.run'),
+                icon: { key: 'workspace-magic.run' },
+                children: executions.map(execution => ({
+                  id: `run-${encodeURIComponent(execution.id)}`,
+                  label: execution.name,
+                  icon: { key: 'workspace-magic.run' },
+                  run: () => { actions.runExecution(execution) },
+                })),
+              })
+            }
+            return rows
+          },
         }), 'workspace-magic: workspace context menu')
+
+        /** Directory of one Workspace, from the Workspace controller snapshot. */
+        const workspacesSnapshot = () => ctx.get('workspaces')?.list?.getSnapshot?.()
+        const workspacePath = (workspaceId) => workspacesSnapshot()?.items?.find(entry => entry.workspaceId === workspaceId)?.path
+        const workspaceTitle = (workspaceId) => workspacesSnapshot()?.items?.find(entry => entry.workspaceId === workspaceId)?.title
 
         /** Workspace id owning a Session, from the Workspace controller snapshot. */
         const workspaceOfSession = (sessionId) => {
@@ -1094,22 +2764,100 @@ window.__ModuleLoader__.load({
           return snapshot?.items?.find(workspace => workspace.sessionIds.includes(sessionId))?.workspaceId
         }
 
+        /**
+         * A stable selector hook over one observable, for components that run
+         * outside the renderer's standard-seat kit (the topic view's portal).
+         * `useSyncExternalStore` with a selector gives the same identity-stable
+         * read the shipped rows get from their injected hooks.
+         */
+        const selectorHookOf = (source) => (selector = (value) => value) => useSyncExternalStore(
+          source.subscribe,
+          () => selector(source.getSnapshot()),
+        )
+
+        /**
+         * The shipped row facts the topic view's Workspace row renders with,
+         * projected once from the same services the shipped browser reads, so
+         * its New Session hint, menu-open pinning, access gating, ellipsis
+         * button and hover paths all match the default view. The projection
+         * recomputes only when one of the sources changes identity.
+         */
+        const menuFactsSource = (() => {
+          const shortcuts = ctx.get('shortcuts')
+          const remoteAccess = ctx.get('remoteAccess')
+          const sources = [
+            ctx.contextMenus.opener,
+            ...(shortcuts?.catalog !== undefined ? [shortcuts.catalog] : []),
+          ]
+          let seen
+          let value
+          return {
+            getSnapshot: () => {
+              const current = sources.map(source => source.getSnapshot())
+              if (value === undefined || current.some((snap, index) => snap !== seen?.[index])) {
+                seen = current
+                const catalog = shortcuts?.catalog?.getSnapshot?.() ?? []
+                value = {
+                  newShortcut: Array.isArray(catalog)
+                    ? catalog.find(row => row.id === 'session.new')
+                    : undefined,
+                  useOpener: selectorHookOf(ctx.contextMenus.opener),
+                  /**
+                   * The shared ellipsis control, rebuilt on the shipped row
+                   * button's exact behavior (`contextMenu.button`, size row):
+                   * same opener contract, same anchor point under the button,
+                   * same toggle semantics — with `ctx.contextMenus.open` as
+                   * the store side.
+                   */
+                  toggleMenu: (button, target, point) => {
+                    if (ctx.contextMenus.opener.getSnapshot() === button) {
+                      ctx.contextMenus.close()
+                      return
+                    }
+                    ctx.contextMenus.open(target, point, { opener: button })
+                  },
+                  useWorkspaceAccess: (workspaceId, action) => {
+                    const source = remoteAccess?.source?.('workspace', workspaceId, action)
+                    return source !== undefined && source.getSnapshot() === true
+                  },
+                }
+              }
+              return value
+            },
+            subscribe: (listener) => {
+              const offs = sources.map(source => source.subscribe(listener))
+              return () => { for (const off of offs) off() }
+            },
+          }
+        })()
+
+        /** Host facts (the account home) for the topic view's hover paths. Resolved lazily:
+         *  the remote service may activate after this plugin's apply, and a one-time
+         *  capture would freeze absence for the page's lifetime. */
+        const hostInfoSource = (() => {
+          return {
+            getSnapshot: () => ctx.get('remote')?.$host,
+            subscribe: (listener) => ctx.on('connection/reset', listener),
+          }
+        })()
+
         // A Session manages its own membership from its row menu: the group it
         // sits in offers "Remove from group", and every other group of the same
-        // Workspace is one row away.
+        // Workspace is one row away. These rows belong to the topic grouping
+        // view alone; the shipped workspace view keeps its native Session menu
+        // completely untouched.
         ctx.effect(() => ctx.contextMenus.register({
           id: 'workspace-magic.session-group',
           target: 'session',
           order: 500,
           observe: menuSources,
           resolve: ({ sessionId, displayTitle }) => {
+            if (modeStore.getSnapshot() !== 'topic') return []
             const state = groups.store.getSnapshot()
             if (state.status !== 'ready') return []
             const current = state.groups.find(group => group.sessionIds.includes(sessionId))
             const workspaceId = current?.workspaceId ?? workspaceOfSession(sessionId)
             if (workspaceId === undefined) return []
-            const siblings = state.groups
-              .filter(group => group.workspaceId === workspaceId && group.id !== current?.id)
             const rows = []
             if (current !== undefined) {
               rows.push({
@@ -1124,108 +2872,111 @@ window.__ModuleLoader__.load({
                 },
               })
             }
-            const moveIn = (group) => {
-              attempt(t('error.save'), async () => {
-                await mutate('addSession', { id: group.id, sessionId })
-                notify(t('notice.moved', { name: group.name }))
+            // "New group and move in…" belongs to the topic-grouping view as
+            // well.
+            if (modeStore.getSnapshot() === 'topic') {
+              rows.push({
+                id: 'new-group',
+                label: t('newGroupForSession'),
+                icon: { key: 'workspace-magic.new-group' },
+                run: () => { openDialog({ kind: 'create', workspaceId, sessionId, suggestion: displayTitle }) },
               })
             }
-            if (siblings.length > 1) {
-              rows.push({
-                id: 'move',
-                label: t('moveSession'),
-                icon: { key: 'workspace-magic.group' },
-                children: siblings.map(group => ({
-                  id: `to-${encodeURIComponent(group.id)}`,
-                  label: group.name,
-                  icon: { key: 'workspace-magic.group' },
-                  run: () => { moveIn(group) },
-                })),
-              })
-            } else if (siblings.length === 1) {
-              const [only] = siblings
-              rows.push({
-                id: 'move',
-                label: t('moveSession'),
-                icon: { key: 'workspace-magic.group' },
-                run: () => { moveIn(only) },
-              })
-            }
-            rows.push({
-              id: 'new-group',
-              label: t('newGroupForSession'),
-              icon: { key: 'workspace-magic.new-group' },
-              run: () => { openDialog({ kind: 'create', workspaceId, sessionId, suggestion: displayTitle }) },
-            })
+            if (rows.length === 0) return []
             // The shipped Session menu ends its own groups with Copy ID at 450,
             // so this contribution starts a new visual group.
             return [{ ...rows[0], separatorBefore: true }, ...rows.slice(1)]
           },
         }), 'workspace-magic: session group menu')
 
+        /**
+         * A group row's own right-click menu (topic view only). Group rows are
+         * drawn by this plugin, so they own a dedicated target family; every
+         * row here operates on the captured group through the same Host
+         * operations the rest of the plugin uses.
+         */
+        ctx.effect(() => ctx.contextMenus.register({
+          id: 'workspace-magic.group-actions',
+          target: 'workspace-magic.group',
+          order: 100,
+          observe: menuSources,
+          resolve: ({ groupId }) => {
+            if (modeStore.getSnapshot() !== 'topic') return []
+            const state = groups.store.getSnapshot()
+            if (state.status !== 'ready') return []
+            const group = state.groups.find(entry => entry.id === groupId)
+            if (group === undefined) return []
+            // Executions attached directly to this group; nested groups own
+            // their own execution menus.
+            const executions = (state.executions ?? []).filter(entry => entry.workspaceId === group.workspaceId
+              && entry.groupId === group.id)
+            const rows = [
+              {
+                id: 'new-subgroup',
+                label: t('groupMenu.newSubgroup'),
+                icon: { key: 'workspace-magic.new-group' },
+                run: () => { openDialog({ kind: 'create', workspaceId: group.workspaceId, parentId: group.id }) },
+              },
+              {
+                id: 'new-execution',
+                label: t('execMenu.new'),
+                icon: { key: 'workspace-magic.run' },
+                run: () => { openDialog({ kind: 'execution.create', workspaceId: group.workspaceId, groupId: group.id, cwd: workspacePath(group.workspaceId) }) },
+              },
+              ...(executions.length === 0 ? [] : [
+                {
+                  id: 'manage-executions',
+                  label: t('execMenu.manage'),
+                  icon: { key: 'workspace-magic.manage' },
+                  run: () => { openDialog({ kind: 'execution.manage', workspaceId: group.workspaceId, groupId: group.id, cwd: workspacePath(group.workspaceId), workspaceTitle: workspaceTitle(group.workspaceId) }) },
+                },
+                {
+                  id: 'run-execution',
+                  label: t('execMenu.run'),
+                  icon: { key: 'workspace-magic.run' },
+                  children: executions.map(execution => ({
+                    id: `run-${encodeURIComponent(execution.id)}`,
+                    label: execution.name,
+                    icon: { key: 'workspace-magic.run' },
+                    run: () => { actions.runExecution(execution) },
+                  })),
+                },
+              ]),
+              {
+                id: 'edit',
+                label: t('groupMenu.edit'),
+                icon: { key: 'workspace-magic.edit' },
+                run: () => { openDialog({ kind: 'edit', groupId: group.id }) },
+              },
+              {
+                id: 'delete',
+                label: t('groupMenu.delete'),
+                icon: { key: 'workspace-magic.delete' },
+                danger: true,
+                separatorBefore: true,
+                run: () => { openDialog({ kind: 'delete', groupId: group.id }) },
+              },
+            ]
+            return rows
+          },
+        }), 'workspace-magic: group row context menu')
+
         ctx.slots.inject('contextMenu.icon', function* () {
           for (const [key, Icon] of Object.entries({
             'workspace-magic.new-group': IconFolderOpenRegular,
             'workspace-magic.group': IconLayersOutlineRegular,
             'workspace-magic.add-session': IconPlusOutlineRegular,
-            'workspace-magic.prompt': IconEditOutlineRegular,
-            'workspace-magic.rename': IconListPenOutlineRegular,
-            'workspace-magic.delete': IconTrashOutlineRegular,
             'workspace-magic.remove-session': IconCloseOutlineRegular,
+            'workspace-magic.edit': IconEditOutlineRegular,
+            'workspace-magic.delete': IconTrashOutlineRegular,
+            'workspace-magic.run': IconPlayOutlineRegular,
+            'workspace-magic.manage': IconSettingsOutlineRegular,
           })) {
             yield ctx.slots.register({ name: 'contextMenu.icon', key }, Icon)
           }
         })
 
-        /* ---------------------------------------------------- shipped-row seats */
-
-        // The shipped Session row renders a group glyph after its time label and
-        // names the group on its hover card; both read the same group document.
-        ctx.slots.inject('sidebar.session.row.trailing', function* () {
-          yield ctx.slots.register({
-            name: 'sidebar.session.row.trailing',
-            id: 'group-badge',
-            order: 50,
-            locale: NS,
-            inject: () => ({ hooks: { groups: groups.store } }),
-          }, GroupTrailingBadge)
-        })
-        ctx.slots.inject('sidebar.session.row.hover', function* () {
-          yield ctx.slots.register({
-            name: 'sidebar.session.row.hover',
-            id: 'group-hover',
-            order: 50,
-            locale: NS,
-            inject: () => ({ hooks: { groups: groups.store } }),
-          }, GroupHoverSection)
-        })
-
         /* --------------------------------------------------- topic-grouping view */
-
-        /**
-         * The region's grouping mode, owned by this plugin because the
-         * shipped menu's list is fixed. `topic` is this plugin's own mode;
-         * every other value is the shipped browser's own and renders it.
-         */
-        const readMode = () => {
-          try {
-            return localStorage.getItem(VIEW_MODE_KEY) === 'topic' ? 'topic' : 'workspace'
-          } catch {
-            return 'workspace'
-          }
-        }
-        const modeStore = createStore(readMode())
-        /** Switch grouping mode and remember a plugin mode across reloads. */
-        const setMode = (mode) => {
-          modeStore.set(mode)
-          try {
-            if (mode === 'topic') localStorage.setItem(VIEW_MODE_KEY, 'topic')
-            else localStorage.removeItem(VIEW_MODE_KEY)
-          } catch {
-            // Storage can be unavailable (private mode); the mode still applies
-            // for this page load.
-          }
-        }
 
         /**
          * Add "Topic grouping" to the shipped view-options menu's grouping
@@ -1234,7 +2985,8 @@ window.__ModuleLoader__.load({
          * shared `Menu` primitive is wrapped for as long as this plugin is
          * active: only the view-options menu (the one that carries the
          * shipped "Group by" heading) gains the extra row; every other menu
-         * and every other shipped grouping row renders unchanged.
+         * and every other shipped grouping row renders unchanged. The wrapped
+         * menu never touches the section header or its controls.
          */
         const installTopicGroupingMenu = () => {
           // The shipped browser requires `.../primitives/client`; this plugin
@@ -1258,7 +3010,11 @@ window.__ModuleLoader__.load({
             const original = typeof previous.__workspaceMagicBase === 'function'
               ? previous.__workspaceMagicBase
               : previous
+            const groupIds = ['workspace', 'workspace-tree', 'flat']
             const PatchedMenu = (props) => {
+              // Subscribe so the selected grouping row follows mode switches
+              // that happen outside this menu (the list's own view).
+              const mode = useSyncExternalStore(modeStore.subscribe, modeStore.getSnapshot)
               const items = Array.isArray(props.items) ? props.items : []
               const isViewOptions = items.some(entry => entry.id === 'group-by')
                 && items.some(entry => entry.id === 'workspace-tree')
@@ -1274,12 +3030,26 @@ window.__ModuleLoader__.load({
               const flatIndex = items.findIndex(entry => entry.id === 'flat')
               const nextItems = [...items.slice(0, flatIndex + 1), topic, ...items.slice(flatIndex + 1)]
               const select = (id) => {
-                if (id === 'topic') setMode('topic')
+                if (id === 'topic') {
+                  setMode('topic')
+                  props.onClose?.()
+                  return
+                }
+                // Order, archive-filter and other view-options rows leave
+                // topic mode alone; only a shipped grouping choice exits it.
+                if (groupIds.includes(id)) setMode('workspace')
                 props.onSelect?.(id)
               }
+              // While this plugin's mode is active, mark its row instead of
+              // the shipped grouping row underneath (the native groupBy is
+              // still whatever it was before topic mode was entered).
+              const selectedIds = mode === 'topic' && Array.isArray(props.selectedIds)
+                ? props.selectedIds.map(id => groupIds.includes(id) ? 'topic' : id)
+                : props.selectedIds
               return h(original, {
                 ...props,
                 items: nextItems,
+                selectedIds,
                 onSelect: select,
               })
             }
@@ -1305,61 +3075,6 @@ window.__ModuleLoader__.load({
         }
         ctx.effect(installTopicGroupingMenu, 'workspace-magic: view-options grouping item')
 
-        /** Component rendering the region in topic mode. */
-        function TopicViewEntry(standard) {
-          const sectionScroller = standard.useSectionScroller()
-          const contextMenu = standard.useContextMenu()
-          return h(TopicView, {
-            wide: standard.wide,
-            useSessions: standard.useSessions,
-            useWorkspaces: standard.useWorkspaces,
-            useSessionStatus: standard.useSessionStatus,
-            getTriggerProps: contextMenu.getTriggerProps,
-            useSectionScroller: () => sectionScroller,
-            groups,
-            actions: {
-              openSession: (sessionId) => { ctx.get('uiWorkspace')?.openSession(sessionId) },
-              setGroupExpanded: (id, expanded) => {
-                attempt(t('error.save'), async () => { await mutate('setExpanded', { id, expanded }) })
-              },
-              startSessionInGroup,
-              openDialog,
-            },
-            onModePick: (mode) => { setMode(mode) },
-            t,
-          })
-        }
-
-        // Register the shadow occupant only while topic mode is on, and only
-        // while the sidebar's declaration is live. `slots.inject` waits for
-        // the `sidebar.workspaces` declaration (and re-runs on remount);
-        // inside it, the mode store decides whether the registration exists.
-        // Flipping the mode away withdraws the entry, and the single slot
-        // falls back to the shipped browser with no reload.
-        ctx.effect(() => ctx.slots.inject('sidebar.workspaces', () => {
-          let registration
-          const mount = (mode) => {
-            if (mode !== 'topic' || registration !== undefined) return
-            // The browser-half guard assigns each plugin registration a
-            // priority lower (renders ahead) than every shipped entry, so
-            // this one wins the single cell until it is withdrawn.
-            registration = ctx.slots.register({ name: 'sidebar.workspaces' }, TopicViewEntry)
-          }
-          const unmount = () => {
-            registration?.()
-            registration = undefined
-          }
-          mount(modeStore.getSnapshot())
-          const unsubscribe = modeStore.subscribe(() => {
-            if (modeStore.getSnapshot() === 'topic') mount('topic')
-            else unmount()
-          })
-          return () => {
-            unsubscribe()
-            unmount()
-          }
-        }), 'workspace-magic: topic view shadow')
-
         /* ------------------------------------------------------------ surfaces */
 
         ctx.slots.inject('shell.overlay', function* () {
@@ -1367,14 +3082,51 @@ window.__ModuleLoader__.load({
             name: 'shell.overlay',
             id: 'workspace-magic.dialog',
             locale: NS,
-            inject: () => ({ hooks: { request: dialogStore, groups: groups.store }, actions }),
+            inject: () => ({
+              hooks: { request: dialogStore, groups: groups.store },
+              actions,
+              browse: {
+                ...(typeof ctx.get('uiWorkspace')?.pickDirectory === 'function'
+                  ? { pickDirectory: () => ctx.get('uiWorkspace').pickDirectory() }
+                  : {}),
+                listDirectory: async (path) => {
+                  const uiWorkspace = ctx.get('uiWorkspace')
+                  if (typeof uiWorkspace?.listDirectory === 'function') {
+                    const listing = await uiWorkspace.listDirectory(path)
+                    return { path: listing.path, crumbs: listing.crumbs ?? [], entries: listing.entries ?? [] }
+                  }
+                  const remote = ctx.get('remote')
+                  const result = await remote?.directoryPicker?.list?.(path)
+                  if (result?.ok !== true) throw new Error(result?.error?.message ?? 'directory picker failed')
+                  const listing = result.value
+                  return { path: listing.path, crumbs: listing.crumbs ?? [], entries: listing.entries ?? [] }
+                },
+              },
+            }),
           }, GroupDialogs)
           yield ctx.slots.register({
             name: 'shell.overlay',
             id: 'workspace-magic.notice',
             locale: NS,
-            inject: () => ({ hooks: { notice: noticeStore }, dismiss: () => { noticeStore.set(null) } }),
+            inject: () => ({ hooks: { notice: noticeStore }, dismiss: dismissNotice }),
           }, Notice)
+          yield ctx.slots.register({
+            name: 'shell.overlay',
+            id: 'workspace-magic.topic',
+            order: 5,
+            locale: NS,
+            inject: () => ({
+              hooks: {
+                mode: modeStore,
+                menuFacts: menuFactsSource,
+                hostInfo: hostInfoSource,
+              },
+              groups,
+              actions,
+              notify,
+              onFallback: fallbackToWorkspace,
+            }),
+          }, TopicHost)
         })
       },
     }
