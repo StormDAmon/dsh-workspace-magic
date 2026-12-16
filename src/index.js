@@ -34,8 +34,8 @@ const MAX_PROMPT_LENGTH = 20_000
 const MAX_GROUP_SESSIONS = 500
 /** Deepest accepted nesting: a top-level group sits at level 1. */
 const MAX_GROUP_DEPTH = 8
-/** Longest accepted concatenated group prompt: every level at its limit, joined by blank lines. */
-const MAX_SESSION_PROMPT_LENGTH = MAX_PROMPT_LENGTH * MAX_GROUP_DEPTH + 2 * (MAX_GROUP_DEPTH - 1)
+/** Longest accepted concatenated group prompt: every level at its limit, joined by single spaces. */
+const MAX_SESSION_PROMPT_LENGTH = MAX_PROMPT_LENGTH * MAX_GROUP_DEPTH + (MAX_GROUP_DEPTH - 1)
 /** Longest accepted execution name, in UTF-16 code units. */
 const MAX_EXECUTION_NAME_LENGTH = 120
 /** Longest accepted execution command, in UTF-16 code units. */

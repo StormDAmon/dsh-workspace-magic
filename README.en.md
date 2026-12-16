@@ -21,7 +21,9 @@ View options → Order by
   └─ Activity first      ← default after install; working / waiting sessions stay on top
 
 Magic groups view
-  Workspace
+  Workspace (monorepo root)
+  ├─ Child workspace apps/web  ← nested by folder, same rule as the shipped "Workspace tree"
+  │  └─ Groups
   ├─ Group A (own starter prompt)
   │  ├─ Subgroup A1      ← up to 8 levels
   │  └─ Sessions
@@ -31,10 +33,12 @@ Magic groups view
 
 ## Features
 
+- **Workspaces nested by folder**: in the Magic groups view, workspaces are arranged by the shipped **Workspace tree** rule — a workspace whose folder lies inside another registered workspace's folder hangs under that workspace (nearest ancestor wins), and each level shifts the whole section 12px to the right, the shipped metric. Folding a parent workspace folds its child workspaces with it; the child workspace holding the current session and every workspace above it open on their own, and the folder icons along the path take the active tint like the shipped tree.
 - **Nested groups**: each workspace can hold a forest of group trees up to 8 levels deep, with unique names at each level. Groups never cross workspace boundaries.
 - **Per-level prompts**: starting a session inside a group concatenates the prompts of that group and every ancestor, outermost first, and sends them to the model as hidden context. The composer stays empty, the prompt is not part of the conversation, and it is snapshotted when the session starts.
+- **Prompt viewer**: a blank Session with starter prompts shows **Starter prompts** at the right of the preset row above the composer. Its dialog lists the effective snapshot by group level when the group configuration still matches; without prompts, the button stays hidden.
 - **Session management**: move sessions in and out from the session menu or by dragging rows onto a group or workspace row. Native rename, pin, fork, Copy Session ID, archive, and the rest of the session menu stay intact.
-- **Activity first**: a new **Activity first** ordering is added and is the default after installing the plugin. Sessions that are working (running, or with a running subagent) or awaiting review (waiting for your confirmation or carrying an unread completion) always stay at the top of their list; the other sessions keep their existing order. Switch back to the native **Manual** or **Last updated** ordering from **View options → Order by**.
+- **Activity first**: a new **Activity first** ordering is added and is the default after installing the plugin. Sessions that are working (running, or with a running subagent), awaiting review (waiting for your confirmation or carrying an unread completion), updated within the last 5 minutes, or currently selected always stay at the top of their list; the other sessions keep their existing order. Switch back to the native **Manual** or **Last updated** ordering from **View options → Order by**.
 - **Executions**: workspace and group menus gain New execution (name, command, working directory, run mode). Runs execute in a sidebar terminal tab or in the background with a completion toast.
 - **Native experience**: search, folding, shortcuts, hover cards, workspace row buttons, and menus are preserved; disabling the plugin restores the sidebar.
 
@@ -77,16 +81,18 @@ Uninstalling withdraws the menu rows, dialogs, and Magic groups view; the sideba
 - Magic groups is the default view after installation and replaces only the list body. The section header, search, view options, and add-workspace button stay mounted and unchanged.
 - Switching to a native grouping mode restores the native list without a reload and does not add grouping rows to native menus. An explicit native choice is remembered.
 - At any level that holds both groups and sessions, groups come first: subgroups precede the group's own sessions, and top-level groups precede the workspace's ungrouped sessions.
+- A newly created session first shows an **Untitled** draft row in its group or workspace. Sending the first message makes it permanent; switching away without sending removes the draft row immediately.
 - Ungrouped sessions sit directly under their workspace with no heading.
-- Group and ungrouped lists show the first 5 sessions by default (blank drafts do not count), and **Show {n} more sessions** unfolds 10 more at a time. Whenever an inactive session is visible in the list — neither working (running, or with a running subagent) nor awaiting review (waiting for your confirmation or carrying an unread completion) — a **Show less** button appears at the bottom; clicking it folds every inactive session away, leaving only working and waiting-for-review sessions, with **Show {n} more sessions** to bring them back. Working and waiting-for-review sessions are never folded away.
+- Group and ungrouped lists show the first 5 sessions by default (blank drafts do not count), and **Show {n} more sessions** unfolds 10 more at a time. Whenever an inactive session is visible in the list — neither working (running, or with a running subagent), nor awaiting review (waiting for your confirmation or carrying an unread completion), nor updated within the last 5 minutes, nor the currently selected session — a **Show less** button appears at the bottom; clicking it folds every inactive session away, leaving only working, waiting-for-review, recently updated, and currently selected sessions, with **Show {n} more sessions** to bring them back. Working, waiting-for-review, recently updated, and currently selected sessions are never folded away. **Folding never empties a list**: when a list has no active session at all, a fold still keeps its first 2 inactive sessions, shows no **Show less** button, and offers only **Show {n} more sessions**, so a group never disappears from the sidebar. A scan runs every 20 seconds: inactive sessions last updated more than 5 minutes ago are folded automatically, without waiting for a click on **Show less**.
 - Nesting is limited to 8 levels; a group cannot be moved into its own subtree, and duplicate names at the same level are rejected.
 - If the Magic groups view cannot be shown (a render error, or the list area is missing), the plugin switches back to the native **By workspace** view and reports it. The choice persists across reloads.
 
 ### Group prompts
 
 - Each group has an optional starter prompt; an empty level contributes nothing while other levels still do.
-- Starting a session from a group joins **outermost → current** with a blank line and writes the result into a host-side system prompt segment visible only to the model. It never enters the composer, a conversation message, or the visible update line.
+- Starting a session from a group joins **outermost → current** into one plain text, separated by a single space with no label or explanatory wording, and writes the result into a host-side system prompt segment visible only to the model. It never enters the composer, a conversation message, or the visible update line.
 - The prompt is snapshotted at session creation; later edits, moves, or deletion of the group do not change existing sessions.
+- When the Session's current group or an ancestor has a prompt, the blank Session page shows **Starter prompts**. The read-only dialog labels each level outermost first and preserves line breaks; an empty ancestry chain hides the button. It reads the already-loaded group document and requires no extra Host endpoint.
 - Moving an existing session into a group adds no prompt. Only sessions started from a group use prompts.
 
 ### Managing sessions
@@ -97,7 +103,8 @@ Uninstalling withdraws the menu rows, dialogs, and Magic groups view; the sideba
 - A session belongs to one group at a time; moving it elsewhere leaves its previous group.
 - Archived session rows cannot be opened in the Magic groups view until they are unarchived.
 - Drag reordering of sessions is a native list capability; switch to a native grouping mode to use it.
-- **Activity first** under **View options → Order by** moves working (running or with a running subagent) and waiting-for-review (waiting for your confirmation or carrying an unread completion) sessions to the top of their group or ungrouped list in real time; when that state ends, the session returns to its previous position among the other sessions.
+- **Activity first** under **View options → Order by** moves working (running or with a running subagent), waiting-for-review (waiting for your confirmation or carrying an unread completion), recently updated (within the last 5 minutes), and currently selected sessions to the top of their group or ungrouped list in real time; when that state ends, the session returns to its previous position among the other sessions.
+- For 30 seconds after a Workspace row is clicked, the list keeps its current order even if activity status or the 20-second scan changes, so rows do not jump right after the click; after 30 seconds it refreshes to the selected ordering automatically.
 
 ### Executions
 

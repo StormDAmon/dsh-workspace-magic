@@ -27,7 +27,9 @@
  *   and add-workspace controls stay mounted and untouched; in topic mode this
  *   plugin portals its Workspace → Groups → Subgroups → Sessions tree into the
  *   shipped list seat and hides only that seat's native body; sessions no
- *   group claims are listed directly at the workspace's outer level.
+ *   group claims are listed directly at the workspace's outer level. The
+ *   Workspaces themselves nest by folder the way the shipped "Workspace tree"
+ *   grouping nests them (nearest registered ancestor wins, 12px per level).
  *   Picking any shipped grouping row restores the native body with no reload.
  *
  * Groups nest: each record may name a parent, so a Workspace holds a forest of
@@ -108,6 +110,18 @@ window.__ModuleLoader__.load({
     const TOPIC_SESSION_WATERMARK_BASE = 5
     /** Extra Session rows each "Show more" reveals. */
     const TOPIC_SESSION_WATERMARK_STEP = 10
+    /**
+     * Inactive Session rows a folded list still shows. Folding hides every
+     * inactive row only while active rows remain; a list with no active
+     * Session keeps this many most recent rows so it never folds to nothing.
+     */
+    const TOPIC_SESSION_FOLD_KEEP = 2
+    /** A Session whose content was updated this recently always counts as active. */
+    const ACTIVITY_WINDOW_MS = 5 * 60_000
+    /** How often the view re-checks that activity window and auto-folds inactive rows. */
+    const AUTO_FOLD_SCAN_MS = 20_000
+    /** After a Workspace row is clicked, keep the Session order fixed for this long. */
+    const WORKSPACE_CLICK_SORT_HOLD_MS = 30_000
 
     const zh = {
       'error.load': '读取分组失败',
@@ -182,6 +196,10 @@ window.__ModuleLoader__.load({
       'create.prompt': '分组提示词',
       'create.prompt.placeholder': '例如：请聚焦在XX模块开展工作。',
       'create.prompt.saveHint': '留空表示这个分组新建会话时不带前置提示词。提示词不会显示在输入框里，只随会话发给模型。',
+      'prompt.view': '前置提示词',
+      'prompt.view.tooltip': '查看本会话已生效的分组提示词（只读）',
+      'prompt.viewHint': '以下是当前分组及其上级分组的前置提示词，按外层分组到当前分组的顺序排列。',
+      'prompt.groupLabel': '分组「{name}」',
       'cancel': '取消',
       'create': '新增',
       'close': '关闭',
@@ -212,12 +230,14 @@ window.__ModuleLoader__.load({
       'view.topic': '神奇分组',
       'order.active': '活动置顶',
       'topic.groupNew': '在「{name}」里新建会话',
+      'topic.groupActive': '已折叠，内有活动会话',
       'topic.status.running': '运行中',
       'topic.status.unread': '未读',
       'topic.status.failed': '失败',
       'topic.status.pending': '等待确认',
       'topic.row.archived': '已归档',
       'topic.archivedHint': '已归档会话暂时无法打开，取消归档后才能查看',
+      'topic.draft': '未命名',
       'topic.newSession': '新会话',
       'topic.newSessionAria': '在「{name}」中新建会话',
       'topic.menuAria': '工作区「{name}」的操作',
@@ -309,6 +329,10 @@ window.__ModuleLoader__.load({
       'create.prompt': 'Group prompt',
       'create.prompt.placeholder': 'For example: focus your work on the XX module.',
       'create.prompt.saveHint': "Leave it empty to start this group's new sessions without a prompt. The prompt never appears in the composer; it is only sent to the model with the session.",
+      'prompt.view': 'Starter prompts',
+      'prompt.view.tooltip': 'View the group starter prompts in effect for this Session (read-only)',
+      'prompt.viewHint': 'These are the starter prompts of the current group and its ancestors, ordered from the outermost group to the current group.',
+      'prompt.groupLabel': 'Group "{name}"',
       'cancel': 'Cancel',
       'create': 'Create',
       'close': 'Close',
@@ -339,12 +363,14 @@ window.__ModuleLoader__.load({
       'view.topic': 'Magic groups',
       'order.active': 'Activity first',
       'topic.groupNew': 'New session in "{name}"',
+      'topic.groupActive': 'Folded with an active session inside',
       'topic.status.running': 'Running',
       'topic.status.unread': 'Unread',
       'topic.status.failed': 'Failed',
       'topic.status.pending': 'Waiting for you',
       'topic.row.archived': 'Archived',
       'topic.archivedHint': 'Archived sessions cannot be opened. Unarchive it to view.',
+      'topic.draft': 'Untitled',
       'topic.newSession': 'New session',
       'topic.newSessionAria': 'New session in {name}',
       'topic.menuAria': 'Workspace actions for {name}',
@@ -412,16 +438,31 @@ window.__ModuleLoader__.load({
 .wsm-execName{font-size:14px;line-height:20px;color:var(--dsw-alias-label-primary);font-weight:500;overflow-wrap:anywhere}
 .wsm-execMeta{display:flex;align-items:center;gap:6px;min-width:0;font-size:12px;line-height:16px;color:var(--dsw-alias-label-tertiary)}
 .wsm-execBadge{flex:none;padding:0 6px;border-radius:999px;background:var(--dsw-alias-interactive-bg-hover);font-size:11px;line-height:18px;color:var(--dsw-alias-label-secondary)}
-.wsm-execCwd{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+/* The working directory closes the meta row at the far right; auto margins
+   absorb the slack so it hugs the edge even after a short badge set, and the
+   ellipsis trims the path's tail rather than pushing the actions column. */
+.wsm-execCwd{flex:0 1 auto;min-width:0;margin-left:auto;text-align:right;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .wsm-execCommand{font-size:12px;line-height:16px;color:var(--dsw-alias-label-secondary);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .wsm-execActions{flex:none;display:flex;align-items:center;gap:2px}
 .wsm-execDisabled{opacity:.4;cursor:not-allowed}
 .wsm-dirList{max-height:240px;overflow-y:auto}
 .wsm-confirmName{font-size:14px;line-height:22px;color:var(--dsw-alias-label-primary);overflow-wrap:anywhere}
+/* The working-directory field keeps its label on the input's row, pushed to
+   the right like the other right-aligned info in the execution dialogs. */
+.wsm-cwdField{flex-direction:row;align-items:center;gap:8px}
+.wsm-cwdField .wsm-fieldLabel{flex:none;white-space:nowrap;margin-left:auto}
+.wsm-cwdField .wsm-cwdRow{flex:1 1 auto;min-width:0}
 .wsm-pickRow{display:flex;align-items:center;gap:8px;min-height:32px;padding:0 8px;border:0;border-radius:var(--dsw-radius-sm);background:transparent;color:var(--dsw-alias-label-primary);text-align:left;font:inherit;font-size:13px;line-height:20px;cursor:pointer}
 @media (hover:hover){.wsm-pickRow:hover{background:var(--dsw-alias-interactive-bg-hover)}}
 .wsm-pickTitle{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .wsm-pickList{display:flex;flex-direction:column;gap:2px;border:0.5px solid var(--dsw-alias-border-l2);border-radius:var(--dsw-radius-md);padding:4px}
+.wsm-promptButton{flex:none;white-space:nowrap}
+.wsm-promptDialog.wsm-promptDialog{width:min(600px,100%)}
+.wsm-promptList{display:flex;flex-direction:column;gap:16px;width:100%;min-width:0}
+.wsm-promptItem{display:flex;flex-direction:column;gap:7px;min-width:0}
+.wsm-promptName{margin:0;font-size:13px;line-height:20px;font-weight:500;color:var(--dsw-alias-label-secondary);overflow-wrap:anywhere}
+.wsm-promptText{box-sizing:border-box;width:100%;margin:0;padding:12px 14px;border:0.5px solid var(--dsw-alias-border-l3);border-radius:var(--dsw-radius-md);background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font:inherit;font-size:13px;line-height:21px;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text}
+@media (hover:none){.wsm-promptButton{min-height:36px}}
 /* Per-level indents in the nested tree. */
 /* Topic grouping replaces only the shipped list body. The section header,
    search control, view-options menu and add-workspace button stay mounted and
@@ -432,9 +473,21 @@ window.__ModuleLoader__.load({
 [data-wsm-topic-root='true']:has([data-sidebar-workspace-header] input[tabindex='0']) > [data-sidebar-list-area] > .wsm-topicHost{display:none!important}
 .wsm-topicHost{display:block;padding:0 5px 16px}
 .wsm-topicRoot{display:block;color:var(--dsw-alias-label-primary);font-size:13px}
+/* Workspace nesting, like the shipped "Workspace tree": each section sets
+   --dsh-workspace-indent to depth × 12px and every row inside it adds that
+   to its leading padding, so a child Workspace's whole block sits one step
+   right of its parent's own content, exactly the shipped metric.
+   One step is 12px everywhere: a Workspace's nested content (child
+   Workspaces and top-level groups) sits one step right of the Workspace
+   row, a group's own Sessions sit one step right of the group row, and
+   sibling child Workspaces and groups therefore share one left edge. */
 .wsm-topicWorkspace{margin-top:10px}
 .wsm-topicWorkspace:first-child{margin-top:2px}
-.wsm-topicWorkspaceRow{display:flex;align-items:center;gap:6px;height:32px;padding:0 6px;border-radius:var(--dsw-radius-sm);cursor:pointer;color:var(--dsw-alias-label-primary);user-select:none}
+/* Nested child Workspaces sit between their parent's header and the parent's
+   own groups, with the shipped tree's compact sibling spacing. */
+.wsm-topicWorkspace .wsm-topicWorkspace{margin-top:4px}
+.wsm-topicWorkspace .wsm-topicWorkspace:first-child{margin-top:2px}
+.wsm-topicWorkspaceRow{display:flex;align-items:center;gap:6px;height:32px;padding:0 6px 0 calc(6px + var(--dsh-workspace-indent, 0px));border-radius:var(--dsw-radius-sm);cursor:pointer;color:var(--dsw-alias-label-primary);user-select:none}
 @media (hover:hover){.wsm-topicWorkspaceRow:hover{background:var(--dsw-alias-interactive-bg-hover)}}
 .wsm-topicWorkspaceRow.wsm-menuOpen{background:var(--dsw-alias-interactive-bg-hover)}
 .wsm-topicWorkspaceRow[data-drop-active='true']{background:var(--dsw-alias-interactive-bg-hover);box-shadow:inset 0 0 0 1px var(--dsw-alias-state-business-primary)}
@@ -465,12 +518,34 @@ window.__ModuleLoader__.load({
 .wsm-menuBtn.wsm-menuBtn{margin:-4px}
 .wsm-menuBtn:focus-visible{outline-offset:-2px}
 .wsm-topicWorkspaceName{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500}
-.wsm-topicGroupRow{display:flex;align-items:center;gap:6px;height:30px;padding:0 6px 0 12px;border-radius:var(--dsw-radius-sm);cursor:pointer;color:var(--dsw-alias-label-secondary);user-select:none}
-.wsm-topicSubgroupList{margin-left:18px;border-left:0.5px solid var(--dsw-alias-border-l3);padding-left:2px}
+/* Group row: the same geometry as the Workspace row above it (6px leading
+   padding, 16px icon slot, 6px gap, 32px tall) plus one 12px step, so a
+   top-level group lines up exactly with a sibling child Workspace — both
+   are the Workspace's nested content — and a subgroup lines up with its
+   parent's Session rows. */
+.wsm-topicGroupRow{display:flex;align-items:center;gap:6px;height:32px;padding:0 6px 0 calc(18px + var(--dsh-workspace-indent, 0px));border-radius:var(--dsw-radius-sm);cursor:pointer;color:var(--dsw-alias-label-secondary);user-select:none}
+/* Each nesting level below a group shifts its subtree one more 12px step.
+   The tree guide is an absolutely positioned hairline so it never adds a
+   sub-pixel to the step (a real border-left would offset every deeper row
+   by 0.5px and break the alignment by a pixel). */
+.wsm-topicSubgroupList{position:relative;margin-left:12px}
+.wsm-topicSubgroupList::before{content:'';position:absolute;top:0;bottom:0;left:0;width:0.5px;background:var(--dsw-alias-border-l3);pointer-events:none}
 @media (hover:hover){.wsm-topicGroupRow:hover{background:var(--dsw-alias-interactive-bg-hover)}}
 .wsm-topicGroupRow.wsm-menuOpen{background:var(--dsw-alias-interactive-bg-hover)}
 .wsm-topicGroupRow[data-drop-active='true']{background:var(--dsw-alias-interactive-bg-hover);box-shadow:inset 0 0 0 1px var(--dsw-alias-state-business-primary)}
 .wsm-topicGroupRow[data-current='true'] .wsm-topicGroupIcon{color:var(--dsw-alias-state-business-primary)}
+/* Group logo badge: while a FOLDED group has an active Session (running,
+   waiting for the user, unread completion, recently updated, or viewed)
+   somewhere in its subtree — so the row is hidden behind the fold — a small
+   green dot rides the layer logo's top-right corner. An expanded group shows
+   its active rows and carries no badge. The icon slot becomes the badge's
+   containing block; the badge is drawn with the shared success token so it
+   matches the shipped Session row's "done" dot, and sits on a row-colored
+   ring so it reads against the logo's strokes. Because it lives inside the
+   icon slot, it follows the hover swap and disappears together with the
+   logo — the expand triangle never carries it. */
+.wsm-topicGroupIcon{position:relative}
+.wsm-topicGroupBadge{position:absolute;top:-3px;right:-3px;width:8px;height:8px;border-radius:50%;background:var(--dsw-alias-state-success-primary);box-shadow:0 0 0 1.5px var(--dsw-alias-bg-base);pointer-events:none}
 /* Group row: like the workspace row, the group logo swaps to the expand
    triangle on hover — only one icon cell shows at a time. */
 .wsm-topicGroupRow .wsm-topicChevron{display:none}
@@ -486,13 +561,13 @@ window.__ModuleLoader__.load({
 @media (hover:none){.wsm-topicGroupRow .wsm-topicGroupActions{display:inline-flex}}
 .wsm-topicIconBtn{border:none;border-radius:var(--dsw-radius-xs);background:transparent;color:var(--dsw-alias-label-tertiary);width:24px;height:24px;padding:0;display:inline-flex;align-items:center;justify-content:center;cursor:pointer}
 @media (hover:hover){.wsm-topicIconBtn:hover{color:var(--dsw-alias-label-primary);background:var(--dsw-alias-interactive-bg-hover)}}
-.wsm-topicSessionRow{position:relative;display:flex;align-items:center;gap:8px;height:32px;padding:0 6px;border-radius:var(--dsw-radius-sm);cursor:pointer;color:var(--dsw-alias-label-primary);user-select:none}
-/* A Session row that lives under a group is indented past the group's logo
-   cell, so its own logo (status slot) and title sit slightly to the right of
-   the parent group logo at every nesting level. Ungrouped Sessions stay
-   flush with the Workspace's group rows. */
-.wsm-topicGroupBody>.wsm-topicSessionRow{padding-left:18px}
-.wsm-topicGroupBody>.wsm-topicOverflowActions{padding-left:42px}
+.wsm-topicSessionRow{position:relative;display:flex;align-items:center;gap:8px;height:32px;padding:0 6px 0 calc(6px + var(--dsh-workspace-indent, 0px));border-radius:var(--dsw-radius-sm);cursor:pointer;color:var(--dsw-alias-label-primary);user-select:none}
+/* A Session row that lives under a group sits one 12px step right of the
+   group's own icon slot at every nesting level, so its status slot lands
+   under the group's name and the title clears the group logo. Ungrouped
+   Sessions stay flush with the Workspace's folder, like the shipped rows. */
+.wsm-topicGroupBody>.wsm-topicSessionRow{padding-left:calc(30px + var(--dsh-workspace-indent, 0px))}
+.wsm-topicGroupBody>.wsm-topicOverflowActions{padding-left:calc(54px + var(--dsh-workspace-indent, 0px))}
 @media (hover:hover){.wsm-topicSessionRow:hover{background:var(--dsw-alias-interactive-bg-hover)}}
 /* Like the shipped Session row: the hover/focus actions strip (the shared
    ellipsis menu button) appears on hover, focus-within and while its menu is
@@ -522,7 +597,7 @@ window.__ModuleLoader__.load({
 .wsm-topicPin{flex:none;color:var(--dsw-alias-label-tertiary);display:inline-flex}
 .wsm-topicBadge{flex:none;display:inline-flex;align-items:center;gap:3px;max-width:96px;color:var(--dsw-alias-label-tertiary)}
 .wsm-topicBadgeName{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px;line-height:16px}
-.wsm-topicOverflowActions{display:flex;align-items:center;gap:4px;min-width:0;padding-left:30px}
+.wsm-topicOverflowActions{display:flex;align-items:center;gap:4px;min-width:0;padding-left:calc(30px + var(--dsh-workspace-indent, 0px))}
 .wsm-topicOverflowButton{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;height:28px;border:none;border-radius:var(--dsw-radius-sm);padding:0 6px;background:transparent;cursor:pointer;text-align:left;font:inherit;font-size:12px;color:var(--dsw-alias-label-tertiary);white-space:nowrap}
 @media (hover:hover){.wsm-topicOverflowButton:hover{color:var(--dsw-alias-label-secondary)}}
 .wsm-topicHover{display:flex;flex-direction:column;gap:8px}
@@ -638,6 +713,74 @@ window.__ModuleLoader__.load({
     /* --------------------------------------------------------------- dialogs */
 
     /**
+     * Current group prompts, root first. These are the exact records already
+     * returned by the original `state` operation and used when a new Session
+     * starts from a group; no second endpoint or cached snapshot is involved.
+     */
+    function promptEntries(groups, sessionId) {
+      const byId = new Map(groups.map(group => [group.id, group]))
+      const leaf = groups.find(group => group.sessionIds.includes(sessionId))
+      const chain = []
+      const seen = new Set()
+      for (let cursor = leaf; cursor !== undefined && !seen.has(cursor.id);) {
+        seen.add(cursor.id)
+        chain.unshift(cursor)
+        cursor = cursor.parentId === undefined ? undefined : byId.get(cursor.parentId)
+      }
+      const entries = chain.flatMap(group => (typeof group.prompt === 'string' && group.prompt.trim() !== ''
+        ? [{ name: group.name, text: group.prompt }]
+        : []))
+      return entries
+    }
+
+    /** Read-only list of every effective prompt, preserving its original text. */
+    function PromptViewerDialog({ request, useGroups, actions, t }) {
+      const groupsState = useGroups(state => state)
+      const entries = promptEntries(groupsState.groups, request.sessionId)
+      return h(Modal, {
+        open: true,
+        title: t('prompt.view'),
+        description: t('prompt.viewHint'),
+        closeLabel: t('close'),
+        onClose: actions.closeDialog,
+        className: 'wsm-dialog wsm-promptDialog',
+        contentClassName: 'wsm-dialogContent',
+        footer: h(Button, {
+          variant: 'outline',
+          'data-modal-autofocus': '',
+          onClick: actions.closeDialog,
+        }, t('close')),
+      }, h('div', { className: 'wsm-form' }, [
+        h('div', { key: 'list', className: 'wsm-promptList' }, entries.map((entry, index) =>
+          h('section', { key: `${entry.name}-${index}`, className: 'wsm-promptItem' }, [
+            h('h3', { key: 'name', className: 'wsm-promptName' },
+              t('prompt.groupLabel', { name: entry.name })),
+            h('pre', {
+              key: 'text', className: 'wsm-promptText', tabIndex: 0,
+            }, entry.text),
+          ]))),
+      ].filter(Boolean)))
+    }
+
+    /** The blank-session Hero's right-aligned, conditionally visible action. */
+    function PromptViewButton({ sessionId, useGroups, actions, t }) {
+      const groupsState = useGroups(state => state)
+      const entries = promptEntries(groupsState.groups, sessionId)
+      useEffect(() => () => { actions.closePromptDialog(sessionId) }, [sessionId])
+      if (groupsState.status !== 'ready' || entries.length === 0) return null
+      return h(Button, {
+        variant: 'ghost',
+        size: 'sm',
+        className: 'wsm-promptButton',
+        icon: h(IconDeliverDocRegular, { size: 14, 'aria-hidden': 'true' }),
+        title: t('prompt.view.tooltip'),
+        onClick: () => {
+          actions.openDialog({ kind: 'prompt.view', sessionId })
+        },
+      }, t('prompt.view'))
+    }
+
+    /**
      * The group dialog surface. Creation stays at the workspace's top level
      * (or under a parent when opened from a group row's "New subgroup"), and
      * the group row's context menu opens the edit and delete dialog here as
@@ -667,6 +810,9 @@ window.__ModuleLoader__.load({
       }, [nonce])
 
       if (request === null || request === undefined) return null
+      if (request.kind === 'prompt.view') {
+        return h(PromptViewerDialog, { request, useGroups, actions, t })
+      }
       if (request.kind === 'execution.manage') {
         return h(ExecutionManagerDialog, { request, useGroups, actions, t, browse })
       }
@@ -1139,7 +1285,7 @@ window.__ModuleLoader__.load({
             onChange: (event) => { onChange({ ...value, command: event.target.value }) },
           }),
         ]),
-        h('div', { key: 'cwd', className: 'wsm-field' }, [
+        h('div', { key: 'cwd', className: 'wsm-field wsm-cwdField' }, [
           h('label', { key: 'label', className: 'wsm-fieldLabel', htmlFor: fieldId('cwd') }, t('exec.cwd')),
           h('div', { key: 'row', className: 'wsm-cwdRow' }, [
             h('input', {
@@ -1478,7 +1624,7 @@ window.__ModuleLoader__.load({
                 execution.groupId === undefined
                   ? null
                   : h('span', { key: 'group', className: 'wsm-execBadge' }, groupPathOf(execution.groupId)),
-                h('span', { key: 'cwd', className: 'wsm-execCwd', title: execution.cwd }, execution.cwd),
+                h('span', { key: 'cwd', className: 'wsm-execCwd', title: execution.cwd, 'data-align': 'right' }, execution.cwd),
               ]),
               h('div', { key: 'command', className: 'wsm-execCommand', title: execution.command }, execution.command),
             ]),
@@ -1634,6 +1780,24 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * Rows a folded list keeps, in list order. Every active row survives the
+     * fold; a list with no active row keeps its leading TOPIC_SESSION_FOLD_KEEP
+     * inactive rows instead of folding to nothing, so a group whose Sessions
+     * are all idle never disappears from the sidebar. Blank drafts are never
+     * folded and are passed through untouched.
+     */
+    function keptFoldedRows(sessionIds, foldsAway, isBlank) {
+      const active = sessionIds.filter(sessionId => !isBlank(sessionId) && !foldsAway(sessionId))
+      const keepInactive = active.length === 0 ? TOPIC_SESSION_FOLD_KEEP : 0
+      const kept = new Set(active)
+      for (const sessionId of sessionIds) {
+        if (kept.size >= active.length + keepInactive) break
+        if (!isBlank(sessionId) && foldsAway(sessionId)) kept.add(sessionId)
+      }
+      return kept
+    }
+
+    /**
      * Absolute creation time through the dictionary's date template, the same
      * message-clock pattern the shipped workspace hover card uses (a plain
      * toLocaleString would follow the browser language, not the app locale).
@@ -1658,16 +1822,122 @@ window.__ModuleLoader__.load({
       return path
     }
 
+    /** Normalize separators for comparison without interpreting POSIX backslashes as separators. */
+    function folderPath(path) {
+      const windows = /^[A-Za-z]:[/\\]/.test(path) || path.startsWith('\\\\')
+      return (windows ? path.replaceAll('\\', '/') : path).replace(/\/+$/, '')
+    }
+
+    /**
+     * The nearest registered ancestor folder of one Workspace, excluding the
+     * Workspace directory itself — the shipped browser's own rule for its
+     * "Workspace tree" grouping. Paths use Host spelling; matching is
+     * case-sensitive, like Workspace identity.
+     * @param {string} path - Workspace directory.
+     * @param {string[]} parents - registered Workspace directory paths.
+     * @returns {string|undefined} the owning parent path, or undefined when
+     *   no parent contains the Workspace.
+     */
+    function owningParentFolder(path, parents) {
+      const child = folderPath(path)
+      let owner
+      let length = -1
+      for (const parent of parents) {
+        const root = folderPath(parent)
+        if (root.length > length && child !== root && child.startsWith(`${root}/`)) {
+          owner = parent
+          length = root.length
+        }
+      }
+      return owner
+    }
+
+    /**
+     * Nest Workspaces the way the shipped "Workspace tree" grouping does: a
+     * Workspace whose directory lies inside another registered Workspace's
+     * directory becomes that Workspace's child (nearest ancestor wins), so a
+     * monorepo root with `apps/web` and `apps/cli` registered shows one tree.
+     * A cycle in the stored paths (which `owningParentFolder` cannot form on
+     * its own, but a duplicate path can) is broken at the first repeat.
+     * @param {Array<{workspaceId: string, path: string}>} workspaces - registered Workspaces in list order.
+     * @returns {{ parentOf: (id: string) => string|undefined, childrenOf: (id: string|undefined) => string[], depthOf: (id: string) => number, ancestorsOf: (id: string) => Set<string> }}
+     */
+    function workspaceTree(workspaces) {
+      const idOfPath = new Map()
+      for (const workspace of workspaces) {
+        // A Workspace without a path has no place in a folder tree; it stays
+        // a root rather than taking the view down with it.
+        if (typeof workspace.path !== 'string') continue
+        // The first registered Workspace owns a duplicated path, exactly like
+        // the shipped `keysByPath` map.
+        if (!idOfPath.has(workspace.path)) idOfPath.set(workspace.path, workspace.workspaceId)
+      }
+      const paths = [...idOfPath.keys()]
+      const parent = new Map()
+      for (const workspace of workspaces) {
+        if (typeof workspace.path !== 'string') {
+          parent.set(workspace.workspaceId, undefined)
+          continue
+        }
+        const ownerPath = owningParentFolder(workspace.path, paths)
+        parent.set(workspace.workspaceId, ownerPath === undefined ? undefined : idOfPath.get(ownerPath))
+      }
+      // Break cycles a duplicated path could produce (A inside B, B inside A
+      // through a shared spelling): walk up from each node and cut at the
+      // first repeat by detaching the node that closes the loop.
+      for (const [id, firstParent] of parent) {
+        if (firstParent === undefined) continue
+        const seen = new Set([id])
+        let cursor = firstParent
+        while (cursor !== undefined && !seen.has(cursor)) {
+          seen.add(cursor)
+          cursor = parent.get(cursor)
+        }
+        if (cursor !== undefined) parent.set(id, undefined)
+      }
+      const children = new Map()
+      for (const workspace of workspaces) {
+        const key = parent.get(workspace.workspaceId)
+        const bucket = children.get(key)
+        if (bucket === undefined) children.set(key, [workspace.workspaceId])
+        else bucket.push(workspace.workspaceId)
+      }
+      const depthOf = (id) => {
+        let depth = 0
+        const seen = new Set()
+        for (let cursor = parent.get(id); cursor !== undefined && !seen.has(cursor); cursor = parent.get(cursor)) {
+          seen.add(cursor)
+          depth += 1
+        }
+        return depth
+      }
+      const ancestorsOf = (id) => {
+        const ids = new Set()
+        for (let cursor = parent.get(id); cursor !== undefined && !ids.has(cursor); cursor = parent.get(cursor)) {
+          ids.add(cursor)
+        }
+        return ids
+      }
+      return {
+        parentOf: (id) => parent.get(id),
+        childrenOf: (id) => children.get(id) ?? [],
+        depthOf,
+        ancestorsOf,
+      }
+    }
+
     /**
      * One Workspace header row inside the topic view, built on the same
      * affordances as the shipped rows: the folder-to-triangle hover swap, a
      * hover-revealed action strip (the shared ellipsis menu button and New
      * Session), right-click on the shared workspace menu target, and the
-     * shipped hover card. The row's gesture and its menu button share one
-     * opener id, so both mark the same open menu.
+     * shipped hover card. Like the shipped tree's project row, a Workspace
+     * whose descendant (a nested child Workspace) holds the viewed Session
+     * keeps its active tint even while folded. The row's gesture and its
+     * menu button share one opener id, so both mark the same open menu.
      */
     function TopicWorkspaceRow({
-      workspace, collapsed, containsCurrent, onToggle, onCreate,
+      workspace, collapsed, containsCurrent, containsCurrentDescendant, onToggle, onCreate,
       newShortcut, home, getTriggerProps, toggleMenu, useOpener, useWorkspaceAccess,
       dropActive, onDragOverTarget, onDragLeave, onDropSession, t,
     }) {
@@ -1686,9 +1956,13 @@ window.__ModuleLoader__.load({
           displayTitle: workspace.title,
         },
       }
+      // Same rule as the shipped project row: the folder turns active when
+      // the viewed Session sits in this Workspace's own (expanded) body or
+      // anywhere below it through nested child Workspaces.
+      const active = containsCurrentDescendant === true || (!collapsed && containsCurrent === true)
       const ownRow = h('div', {
         className: `wsm-topicWorkspaceRow${menuOpen ? ' wsm-menuOpen' : ''}`,
-        'data-current': containsCurrent ? 'true' : undefined,
+        'data-current': active ? 'true' : undefined,
         'data-drop-active': dropActive ? 'true' : undefined,
         role: 'treeitem',
         'aria-expanded': !collapsed,
@@ -1814,7 +2088,7 @@ window.__ModuleLoader__.load({
         'aria-description': row.archived ? t('topic.archivedHint') : undefined,
         tabIndex: 0,
         draggable,
-        onDragStart: draggable
+     onDragStart: draggable
           ? (event) => {
             event.stopPropagation()
             event.dataTransfer.effectAllowed = 'move'
@@ -1851,27 +2125,27 @@ window.__ModuleLoader__.load({
         // same session menu target, with the same size and opener contract.
         menuTarget !== undefined && typeof toggleMenu === 'function'
           ? h('span', {
-            key: 'actions',
-            className: 'wsm-topicSessionActions',
-            onClick: (event) => { event.stopPropagation() },
-          }, [
-            h('button', {
-              key: 'menu',
-              type: 'button',
-              className: 'wsm-topicIconBtn wsm-menuBtn',
-              'data-context-menu-trigger': '',
-              'aria-label': t('topic.sessionMenuAria', { name: row.title }),
-              'aria-haspopup': 'menu',
-              'aria-expanded': menuOpen === true,
-              onPointerDown: (event) => { event.stopPropagation() },
-              onClick: (event) => {
-                event.stopPropagation()
-                event.currentTarget.focus({ preventScroll: true })
-                const rect = event.currentTarget.getBoundingClientRect()
-                toggleMenu(menuOpener, menuTarget, { x: rect.left, y: rect.bottom })
-              },
-            }, h(IconEllipsisOutlineRegular, { size: 14 })),
-          ])
+              key: 'actions',
+              className: 'wsm-topicSessionActions',
+              onClick: (event) => { event.stopPropagation() },
+            }, [
+              h('button', {
+                key: 'menu',
+                type: 'button',
+                className: 'wsm-topicIconBtn wsm-menuBtn',
+                'data-context-menu-trigger': '',
+                'aria-label': t('topic.sessionMenuAria', { name: row.title }),
+                'aria-haspopup': 'menu',
+                'aria-expanded': menuOpen === true,
+                onPointerDown: (event) => { event.stopPropagation() },
+                onClick: (event) => {
+                  event.stopPropagation()
+                  event.currentTarget.focus({ preventScroll: true })
+                  const rect = event.currentTarget.getBoundingClientRect()
+                  toggleMenu(menuOpener, menuTarget, { x: rect.left, y: rect.bottom })
+                },
+              }, h(IconEllipsisOutlineRegular, { size: 14 })),
+            ])
           : null,
         row.archived
           ? h('span', { key: 'archived', className: 'wsm-topicBadge' }, t('topic.row.archived'))
@@ -1881,10 +2155,12 @@ window.__ModuleLoader__.load({
 
     /**
      * One group row inside a Workspace section: folder glyph, name, and its
-     * actions. Expanding toggles the group's persisted flag.
+     * actions. Expanding toggles the group's persisted flag. While any
+     * active Session in the group's subtree is hidden behind its fold, the
+     * layer logo carries a small green badge at its top-right corner.
      */
     function TopicGroupRow({
-      group, expanded, containsCurrent, dropActive, onToggle, onNewSession,
+      group, expanded, containsCurrent, hasActive, dropActive, onToggle, onNewSession,
       onDragOverTarget, onDropSession, onDragLeave,
       getTriggerProps, menuOpener, useOpener, t,
     }) {
@@ -1930,17 +2206,26 @@ window.__ModuleLoader__.load({
         },
         ...getTriggerProps(menuTarget, undefined, menuOpener),
       }, [
+        // Same cells as the Workspace row: a 16px icon slot that swaps to
+        // the expand triangle on hover (one icon at a time, so the name
+        // never shifts), then the name. The activity badge rides inside the
+        // icon slot so it shares the logo's hover swap.
+        h('span', { key: 'icon', className: 'wsm-topicSlot wsm-topicGroupIcon' },
+          [
+            h(IconLayersOutlineRegular, { key: 'logo', size: 14 }),
+            hasActive
+              ? [
+                h('span', { key: 'badge', className: 'wsm-topicGroupBadge', 'aria-hidden': 'true' }),
+                h('span', { key: 'label', className: 'wsm-visuallyHidden' }, t('topic.groupActive')),
+              ]
+              : null,
+          ]),
         h('span', {
           key: 'chevron', className: 'wsm-topicChevron',
         }, h(IconTriangleRightFillRegular, {
           size: 14,
           className: expanded ? 'wsm-topicArrow wsm-topicArrowOpen' : 'wsm-topicArrow',
         })),
-        h(IconLayersOutlineRegular, {
-          key: 'icon',
-          size: 14,
-          className: 'wsm-topicGroupIcon',
-        }),
         h('span', { key: 'name', className: 'wsm-topicGroupName' }, group.name),
         h('span', { key: 'actions', className: 'wsm-topicGroupActions' }, actions),
       ])
@@ -2112,6 +2397,8 @@ window.__ModuleLoader__.load({
         groups.store.getSnapshot,
       )
       const [now, setNow] = useState(() => Date.now())
+      /** Timestamp until which a Workspace click keeps the Session order fixed. */
+      const [sortHoldUntil, setSortHoldUntil] = useState(0)
       const [collapsed, setCollapsed] = useState(() => new Set())
       /**
        * Browser-local overflow watermarks, one per group (or per workspace's
@@ -2126,6 +2413,8 @@ window.__ModuleLoader__.load({
        * watermark this is only changed by the user.
        */
       const [foldedInactive, setFoldedInactive] = useState(() => new Set())
+      /** Lists the user explicitly expanded after a "Show less" fold; the scan must not re-fold them. */
+      const [manualExpandedInactive, setManualExpandedInactive] = useState(() => new Set())
       /** Session row being dragged, and the drop target group row currently under it. */
       const [draggingSessionId, setDraggingSessionId] = useState(undefined)
       const [dropGroupId, setDropGroupId] = useState(undefined)
@@ -2162,8 +2451,18 @@ window.__ModuleLoader__.load({
         const group = groupsState.groups.find(entry => entry.sessionIds.includes(sessionId))
         return group?.workspaceId ?? workspaceItems.find(workspace => workspace.sessionIds.includes(sessionId))?.workspaceId
       }
-      /** Flip one workspace between folded and open. */
+      /**
+       * Flip one workspace between folded and open. Folding also drops the
+       * overflow watermarks and inactive folds of every Workspace nested
+       * below it, like the shipped tree's `withinGroupOf` sweep: those rows
+       * are hidden with the subtree and return to their base fold on reopen.
+       */
       const toggleCollapse = (id) => {
+        // Clicking a Workspace row must not let a late status/activity update
+        // reshuffle the list under the pointer: freeze the current order for
+        // five seconds after the click.
+        const holdUntil = Date.now() + WORKSPACE_CLICK_SORT_HOLD_MS
+        setSortHoldUntil(previous => (previous > holdUntil ? previous : holdUntil))
         const willCollapse = !collapsed.has(id)
         setCollapsed((previous) => {
           const next = new Set(previous)
@@ -2171,13 +2470,33 @@ window.__ModuleLoader__.load({
           else next.add(id)
           return next
         })
-        if (willCollapse) clearWatermarksForKey(id)
+        // Folding only: the folded Workspace plus every Workspace nested
+        // below it (by the same folder rule the tree renders by) drops its
+        // overflow watermarks and inactive folds. Re-opening keeps the
+        // user's "show more".
         if (willCollapse) {
+          const nested = workspaceTree(workspaceItems)
+          const subtree = new Set([id])
+          for (const workspace of workspaceItems) {
+            if (nested.ancestorsOf(workspace.workspaceId).has(id)) subtree.add(workspace.workspaceId)
+          }
+          for (const member of subtree) clearWatermarksForKey(member)
           setFoldedInactive((previous) => {
             const next = new Set()
             for (const key of previous) {
-              if (key === `${id}:ungrouped`
-                || groupsState.groups.some(group => group.id === key && group.workspaceId === id)) continue
+              const owner = [...subtree].find(member => key === `${member}:ungrouped`
+                || groupsState.groups.some(group => group.id === key && group.workspaceId === member))
+              if (owner !== undefined) continue
+              next.add(key)
+            }
+            return next
+          })
+          setManualExpandedInactive((previous) => {
+            const next = new Set()
+            for (const key of previous) {
+              const owner = [...subtree].find(member => key === `${member}:ungrouped`
+                || groupsState.groups.some(group => group.id === key && group.workspaceId === member))
+              if (owner !== undefined) continue
               next.add(key)
             }
             return next
@@ -2221,11 +2540,33 @@ window.__ModuleLoader__.load({
           }
           return next
         })
+        setManualExpandedInactive((previous) => {
+          const next = new Set()
+          for (const key of previous) {
+            if (!ids.has(key)) next.add(key)
+          }
+          return next
+        })
       }
       useEffect(() => {
-        const timer = setInterval(() => { setNow(Date.now()) }, 30_000)
+        const timer = setInterval(() => { setNow(Date.now()) }, AUTO_FOLD_SCAN_MS)
         return () => { clearInterval(timer) }
       }, [])
+      useEffect(() => {
+        if (sortHoldUntil === 0) return undefined
+        const remaining = sortHoldUntil - Date.now()
+        if (remaining <= 0) {
+          heldTopicOrders.current.clear()
+          setSortHoldUntil(0)
+          return undefined
+        }
+        const timer = window.setTimeout(() => {
+          heldTopicOrders.current.clear()
+          setSortHoldUntil(0)
+          setNow(Date.now())
+        }, remaining)
+        return () => { window.clearTimeout(timer) }
+      }, [sortHoldUntil])
       // Top-level groups of one workspace, document order; nested groups hang
       // off their parent through `childrenOf` instead.
       const sections = useMemo(() => {
@@ -2249,6 +2590,30 @@ window.__ModuleLoader__.load({
         }
         return parentId => byParent.get(parentId) ?? []
       }, [groupsState.groups])
+      /**
+       * Session ids of one group's whole subtree: its own rows plus every
+       * descendant group's, so a Session running three levels down is found
+       * from each ancestor, not only from its own group.
+       * A defensive `seen` set keeps a corrupt parent link from looping.
+       */
+      const subtreeSessionIds = useMemo(() => {
+        const cache = new Map()
+        const collect = (groupId, seen = new Set()) => {
+          if (seen.has(groupId)) return []
+          seen.add(groupId)
+          const group = groupsState.groups.find(entry => entry.id === groupId)
+          const own = group?.sessionIds ?? []
+          return [...own, ...childrenOf(groupId).flatMap(child => collect(child.id, seen))]
+        }
+        return (groupId) => {
+          let ids = cache.get(groupId)
+          if (ids === undefined) {
+            ids = collect(groupId)
+            cache.set(groupId, ids)
+          }
+          return ids
+        }
+      }, [groupsState.groups, childrenOf])
       // Sessions of each workspace that no group claims. They are listed
       // directly at the workspace's outer level (with no heading of their
       // own), so this view lists every session of the workspace even before
@@ -2301,19 +2666,58 @@ window.__ModuleLoader__.load({
         }
         return ids
       }, [groupsState.groups, currentId])
+      // Workspace nesting follows the shipped "Workspace tree" grouping: a
+      // Workspace whose folder lies inside another registered Workspace's
+      // folder hangs under that Workspace (nearest ancestor wins), so the
+      // section order is the shipped list order within each sibling set.
+      const tree = useMemo(() => workspaceTree(workspaceItems), [workspaceItems])
+      const workspaceById = useMemo(
+        () => new Map(workspaceItems.map(workspace => [workspace.workspaceId, workspace])),
+        [workspaceItems],
+      )
+      // Only roots render at the top level; children render inside their
+      // parent's section.
+      const rootWorkspaceIds = useMemo(
+        () => workspaceItems
+          .map(workspace => workspace.workspaceId)
+          .filter(id => tree.parentOf(id) === undefined),
+        [workspaceItems, tree],
+      )
+      // The Workspace holding the viewed Session plus every Workspace above
+      // it, so each level's folder glyph along the path turns the active blue
+      // — even while a folded ancestor hides the Session row itself.
+      const currentWorkspaceAncestors = useMemo(() => {
+        const ids = new Set()
+        if (currentId === undefined) return ids
+        const owner = workspaceItems.find(workspace => workspace.sessionIds.includes(currentId))
+        return owner === undefined ? ids : tree.ancestorsOf(owner.workspaceId)
+      }, [workspaceItems, tree, currentId])
+      // Ancestors of the viewed Session's Workspace open on their own, like
+      // the shipped tree: a Session found through search or a shortcut is
+      // never hidden behind a folded parent Workspace.
+      useEffect(() => {
+        if (currentWorkspaceAncestors.size === 0) return
+        setCollapsed((previous) => {
+          let changed = false
+          const next = new Set()
+          for (const id of previous) {
+            if (currentWorkspaceAncestors.has(id)) changed = true
+            else next.add(id)
+          }
+          return changed ? next : previous
+        })
+      }, [currentWorkspaceAncestors])
       const archivedSet = useMemo(
         () => new Set(archivedIds ?? []),
         [archivedIds],
       )
-      // A blank Session (created but never sent) is only a draft: the list must
-      // not gain a row the moment the button is clicked. Show a Session only
-      // once it is an established conversation (its first message was sent),
-      // so leaving an unsent draft by switching focus never leaves a ghost row
-      // behind.
+      // Keep the currently opened blank Session visible as an untitled draft
+      // row while the user composes. The first message turns it into a normal
+      // row; switching away before sending removes the draft row immediately.
       const visibleTopicSessionIds = (sessionIds) => sessionIds.filter((sessionId) => {
         const summary = byId[sessionId]
         if (summary === undefined) return false
-        return summary.blank !== true
+        return summary.blank !== true || sessionId === currentId
       })
       // Sessions that may never fold away: work still in progress (including
       // a running subagent child), a request waiting for the user, a
@@ -2332,7 +2736,15 @@ window.__ModuleLoader__.load({
         return count
       }
       const isActiveSession = (sessionId) => {
+        // The selected Session is active whatever its state is, so it stays
+        // visible and leads its list in "Activity first" order.
+        if (sessionId === currentId) return true
         if (archivedSet.has(sessionId)) return false
+        // A Session whose content was updated within the activity window is
+        // active regardless of its running / attention state; it only becomes
+        // foldable after ACTIVITY_WINDOW_MS has passed without an update.
+        const updatedAt = byId[sessionId]?.updatedAt
+        if (Number.isFinite(updatedAt) && now - updatedAt < ACTIVITY_WINDOW_MS) return true
         const status = statusOf(sessionId)
         const running = status?.running ?? byId[sessionId]?.running
         return running === true
@@ -2351,25 +2763,12 @@ window.__ModuleLoader__.load({
           if (isActiveSession(sessionId)) ids.add(sessionId)
         }
         return ids
-      }, [statusMap, byId, list, archivedSet])
+      }, [statusMap, byId, list, archivedSet, currentId, now])
       const attentionIds = useMemo(() => {
-        const ids = new Set()
-        for (const sessionId of new Set([
-          ...Object.keys(byId),
-          ...(typeof statusMap?.keys === 'function' ? statusMap.keys() : []),
-        ])) {
-          const status = statusOf(sessionId)
-          const running = status?.running ?? byId[sessionId]?.running
-          if (running === true
-            || runningChildCount(sessionId) > 0
-            || status?.pendingInteraction !== undefined
-            || status?.completionUnread === true) {
-            ids.add(sessionId)
-          }
-        }
+        const ids = new Set(activeSessionIds)
         if (currentId !== undefined) ids.add(currentId)
         return ids
-      }, [statusMap, byId, list, currentId])
+      }, [activeSessionIds, currentId])
       /** Newest-first with a stable tie-break, matching the shipped ordering. */
       const byUpdatedAt = (sessionIds) => [...sessionIds].sort((left, right) => {
         const a = byId[left]?.updatedAt ?? 0
@@ -2383,16 +2782,48 @@ window.__ModuleLoader__.load({
        * keeps every other row in its existing order; "updated" is pure
        * recency, and "manual" keeps the list's stored order.
        */
-      const orderTopicSessions = (sessionIds) => {
-        if (orderMode === 'manual') return sessionIds
-        if (orderMode === 'updated') return byUpdatedAt(sessionIds)
+      const orderTopicSessionsNow = (sessionIds) => {
+        const drafts = []
         const active = []
         const rest = []
         for (const sessionId of sessionIds) {
-          if (activeSessionIds.has(sessionId)) active.push(sessionId)
+          if (byId[sessionId]?.blank === true) drafts.push(sessionId)
+          else if (activeSessionIds.has(sessionId)) active.push(sessionId)
           else rest.push(sessionId)
         }
-        return [...active, ...rest]
+        if (orderMode === 'manual') return [...drafts, ...sessionIds.filter(id => !drafts.includes(id))]
+        if (orderMode === 'updated') return [...drafts, ...byUpdatedAt([...active, ...rest])]
+        return [...drafts, ...active, ...rest]
+      }
+      /**
+       * The last order rendered for each list while a Workspace-click hold is
+       * active. Reading it keeps rows from jumping when activity updates arrive
+       * and recompute the live ordering.
+       */
+      const heldTopicOrders = useRef(new Map())
+      /**
+       * Apply the selected ordering to one group's Session list while a
+       * Workspace click holds sorting. The held order is refreshed after the
+       * hold expires so the list catches up without requiring another click.
+       */
+      const orderTopicSessions = (sessionIds, key) => {
+        const current = orderTopicSessionsNow(sessionIds)
+        if (now >= sortHoldUntil) return current
+        const held = heldTopicOrders.current.get(key)
+        if (held === undefined) {
+          heldTopicOrders.current.set(key, current)
+          return current
+        }
+        const byKey = new Map(current.map(sessionId => [sessionId, sessionId]))
+        const ordered = held.filter(sessionId => byKey.has(sessionId))
+        const seen = new Set(ordered)
+        for (const sessionId of current) {
+          if (!seen.has(sessionId)) {
+            ordered.push(sessionId)
+            seen.add(sessionId)
+          }
+        }
+        return ordered
       }
       /**
        * Render one group's Session list the way the shipped browser folds:
@@ -2400,17 +2831,29 @@ window.__ModuleLoader__.load({
        * attention-bearing (and viewed) row, grows by ten on each Show more,
        * and offers "Show less" whenever a visible row is not active.
        * "Show less" folds every inactive row, not just the rows above the
-       * base watermark.
+       * base watermark — but a list with no active row keeps its
+       * TOPIC_SESSION_FOLD_KEEP leading rows instead of folding to nothing,
+       * so an all-inactive group never disappears.
        */
       const foldSessions = (sessionIds, key) => {
-        const visibleIds = orderTopicSessions(visibleTopicSessionIds(sessionIds))
+        const visibleIds = orderTopicSessions(visibleTopicSessionIds(sessionIds), key)
         const isBlank = (sessionId) => byId[sessionId]?.blank === true
         const required = requiredTopicWatermark(visibleIds, attentionIds, isBlank)
         const baseline = Math.max(TOPIC_SESSION_WATERMARK_BASE, required)
-        const folded = foldedInactive.has(key)
         // "Inactive" means neither working (running, or a running subagent)
         // nor waiting to be viewed (pending confirmation or unread completion).
         const foldsAway = (sessionId) => !activeSessionIds.has(sessionId)
+        // Once an inactive Session has been updated more than five minutes
+        // ago, the list folds it automatically; the 20-second `now` tick is
+        // the scan that applies the expiry. A manual "Show N more" keeps the
+        // list expanded until the user folds it again.
+        const hasInactive = visibleIds.some(sessionId => !isBlank(sessionId) && foldsAway(sessionId))
+        const folded = foldedInactive.has(key)
+          || (hasInactive && !manualExpandedInactive.has(key))
+        // Which rows survive a fold: every active row, or — when there is
+        // none — the leading TOPIC_SESSION_FOLD_KEEP inactive rows, so a
+        // group without any active Session never folds to an empty body.
+        const kept = keptFoldedRows(visibleIds, foldsAway, isBlank)
         let rows
         let hidden
         let watermark = baseline
@@ -2418,7 +2861,7 @@ window.__ModuleLoader__.load({
           rows = []
           hidden = []
           for (const sessionId of visibleIds) {
-            if (isBlank(sessionId) || !foldsAway(sessionId)) rows.push(sessionId)
+            if (isBlank(sessionId) || kept.has(sessionId)) rows.push(sessionId)
             else hidden.push(sessionId)
           }
         } else {
@@ -2442,6 +2885,9 @@ window.__ModuleLoader__.load({
         if (!showsInactive && hidden.length === 0) return visibleSessions
         // "Show less" is offered whenever an inactive Session is visible: it
         // folds every inactive row, not just the rows above the base watermark.
+        // It is only offered while the list is unfolded: a folded list (no
+        // active Session, so only the TOPIC_SESSION_FOLD_KEEP survivors are
+        // visible) has nothing left to fold and offers only "Show N more".
         // "Show N more sessions" unfolds either the normal overflow or, after
         // "Show less", the inactive rows again; both sit side by side.
         const expanded = !folded && watermark > baseline
@@ -2457,12 +2903,24 @@ window.__ModuleLoader__.load({
             next.add(key)
             return next
           })
+          setManualExpandedInactive((previous) => {
+            if (!previous.has(key)) return previous
+            const next = new Set(previous)
+            next.delete(key)
+            return next
+          })
         }
         const expand = () => {
           if (folded) {
             setFoldedInactive((previous) => {
               const next = new Set(previous)
               next.delete(key)
+              return next
+            })
+            setManualExpandedInactive((previous) => {
+              if (previous.has(key)) return previous
+              const next = new Set(previous)
+              next.add(key)
               return next
             })
             setSessionWatermarks(previous => ({
@@ -2481,7 +2939,7 @@ window.__ModuleLoader__.load({
           }))
         }
         const buttons = []
-        if (showsInactive) {
+        if (showsInactive && !folded) {
           buttons.push(h('button', {
             key: 'collapse',
             type: 'button',
@@ -2504,11 +2962,11 @@ window.__ModuleLoader__.load({
       const renderSession = (sessionId) => {
         const summary = byId[sessionId]
         if (summary === undefined) return null
-        if (summary.blank === true) return null
+        if (summary.blank === true && sessionId !== currentId) return null
         const status = statusOf(sessionId)
         const row = {
           id: sessionId,
-          title: summary.title || summary.displayTitle,
+          title: summary.blank === true ? t('topic.draft') : (summary.title || summary.displayTitle),
           blank: summary.blank === true,
           updatedAt: summary.updatedAt,
           running: status?.running === true,
@@ -2543,10 +3001,18 @@ window.__ModuleLoader__.load({
 
       const renderGroup = (group) => {
         const expanded = group.expanded !== false
+        // The badge means "an active Session is hidden behind this fold": it
+        // lights only a group that is itself folded AND has an active Session
+        // somewhere in its subtree, with the same predicate the fold uses.
+        // An expanded group shows its active rows, so it carries no badge;
+        // the folded ancestor that hides them is the one that owes the hint.
+        const hasActive = !expanded
+          && subtreeSessionIds(group.id).some(sessionId => activeSessionIds.has(sessionId))
         return h('div', { key: group.id, role: 'none' }, [
           h(TopicGroupRow, {
             key: 'head', group, expanded,
             containsCurrent: currentGroupIds.has(group.id),
+            hasActive,
             dropActive: dropGroupId === group.id,
             onToggle: () => {
               if (expanded) clearWatermarksForSubtree(group.id)
@@ -2580,12 +3046,24 @@ window.__ModuleLoader__.load({
         ])
       }
 
-      /** New Session inside one Workspace through the shipped service. */
+      /**
+       * New Session inside one Workspace through the shipped service. Like
+       * the shipped tree's own create, the target Workspace opens first: the
+       * hover strip's button is reachable on a folded row, and the new
+       * Session's row must not land inside a folded body where nothing
+       * appears to have happened.
+       */
       const createInWorkspace = (workspaceId) => {
         if (actions.createSessionInWorkspace === undefined) {
           notify(t('error.create'))
           return
         }
+        setCollapsed((previous) => {
+          if (!previous.has(workspaceId)) return previous
+          const next = new Set(previous)
+          next.delete(workspaceId)
+          return next
+        })
         actions.createSessionInWorkspace(workspaceId)
       }
 
@@ -2601,33 +3079,46 @@ window.__ModuleLoader__.load({
           foldSessions(sessionIds, `${workspace.workspaceId}:ungrouped`))
       }
 
-      // Only the body is rendered here. The shipped section header (title,
-      // search, view options, add workspace) stays mounted above this host;
-      // entering and leaving topic mode never redraws or replaces it.
-      return h('div', { className: 'wsm-topicRoot' },
-        workspaceItems.map(workspace => h('div', {
-          key: workspace.workspaceId, className: 'wsm-topicWorkspace', role: 'none',
+      /**
+       * One Workspace section, laid out like the shipped "Workspace tree":
+       * the header row, then its nested child Workspaces, then its own groups
+       * and ungrouped Sessions. `depth` is the nesting level (0 for roots);
+       * the whole section shifts right by `depth × 12px` through the
+       * `--dsh-workspace-indent` custom property, exactly the shipped
+       * browser's metric, so the header, every group row, every Session row
+       * and the overflow buttons of a child Workspace all line up under its
+       * own folder. Child Workspaces share their parent's fold: a folded
+       * parent hides its whole subtree, like the shipped tree.
+       */
+      const renderWorkspace = (workspace, depth) => {
+        const id = workspace.workspaceId
+        const isCollapsed = collapsed.has(id)
+        const childWorkspaces = tree.childrenOf(id)
+        return h('div', {
+          key: id, className: 'wsm-topicWorkspace', role: 'none',
+          style: { '--dsh-workspace-indent': `${depth * 12}px` },
         }, [
           h(TopicWorkspaceRow, {
             key: 'head',
             workspace,
-            collapsed: collapsed.has(workspace.workspaceId),
+            collapsed: isCollapsed,
             containsCurrent: workspace.sessionIds.includes(currentId),
-            onToggle: () => { toggleCollapse(workspace.workspaceId) },
-            onCreate: () => { createInWorkspace(workspace.workspaceId) },
-            dropActive: dropWorkspaceId === workspace.workspaceId,
+            containsCurrentDescendant: currentWorkspaceAncestors.has(id),
+            onToggle: () => { toggleCollapse(id) },
+            onCreate: () => { createInWorkspace(id) },
+            dropActive: dropWorkspaceId === id,
             onDragOverTarget: () => {
               if (draggingSessionRef.current !== undefined) {
-                setDropWorkspaceId(workspace.workspaceId)
+                setDropWorkspaceId(id)
                 setDropGroupId(undefined)
               }
             },
             onDragLeave: () => {
-              setDropWorkspaceId(current => (current === workspace.workspaceId ? undefined : current))
+              setDropWorkspaceId(current => (current === id ? undefined : current))
             },
-            onDropSession: (id) => {
-              if (id === undefined || id === '') return
-              dropSessionIntoWorkspace(workspace, id)
+            onDropSession: (sessionId) => {
+              if (sessionId === undefined || sessionId === '') return
+              dropSessionIntoWorkspace(workspace, sessionId)
             },
             newShortcut: menuFacts.newShortcut,
             home,
@@ -2637,11 +3128,24 @@ window.__ModuleLoader__.load({
             useWorkspaceAccess: menuFacts.useWorkspaceAccess,
             t,
           }),
-          collapsed.has(workspace.workspaceId) ? null : h('div', { key: 'groups', role: 'group' }, [
-            ...(sections.get(workspace.workspaceId) ?? []).map(renderGroup),
+          isCollapsed ? null : h('div', { key: 'body', role: 'group' }, [
+            // Nested child Workspaces come first, exactly like the shipped
+            // tree: a child Workspace's section sits between its parent's
+            // header and the parent's own groups and Sessions.
+            ...(childWorkspaces.length === 0 ? [] : childWorkspaces.map(childId =>
+              renderWorkspace(workspaceById.get(childId), depth + 1))),
+            ...(sections.get(id) ?? []).map(renderGroup),
             renderUngrouped(workspace),
           ]),
-        ])))
+        ])
+      }
+
+      // Only the body is rendered here. The shipped section header (title,
+      // search, view options, add workspace) stays mounted above this host;
+      // entering and leaving topic mode never redraws or replaces it. Only
+      // root Workspaces render here; nested ones render inside their parent.
+      return h('div', { className: 'wsm-topicRoot' },
+        rootWorkspaceIds.map(id => renderWorkspace(workspaceById.get(id), 0)))
     }
 
     return {
@@ -2668,6 +3172,10 @@ window.__ModuleLoader__.load({
         }
         const openDialog = (request) => { dialogStore.set({ ...request, nonce: ++noticeSeq }) }
         const closeDialog = () => { dialogStore.set(null) }
+        const closePromptDialog = (sessionId) => {
+          const current = dialogStore.getSnapshot()
+          if (current?.kind === 'prompt.view' && current.sessionId === sessionId) closeDialog()
+        }
 
         ctx.effect(() => {
           const element = document.createElement('style')
@@ -2731,6 +3239,22 @@ window.__ModuleLoader__.load({
         const attempt = (text, run) => { void report(text, run).catch(() => {}) }
 
         /**
+         * Concatenate the prompts of one ancestor chain (root first) into the
+         * one plain text handed to the Host as a Session's hidden context. Each
+         * stored prompt is kept verbatim, blank levels are skipped, and the
+         * remaining levels are separated by a single space: no label, heading,
+         * or other explanatory wording is added between or around them.
+         * @param {object[]} chain - ancestor groups in root-to-group order.
+         * @returns {string} the assembled prompt; empty when no level speaks.
+         */
+        function assemblePrompt(chain) {
+          return chain
+            .map(entry => (typeof entry.prompt === 'string' ? entry.prompt : ''))
+            .filter(text => text.trim() !== '')
+            .join(' ')
+        }
+
+        /**
          * The ancestor chain of one group in the current document, root first,
          * then the group itself. Each level keeps its own starter prompt, so
          * this list is the order in which prompts concatenate.
@@ -2775,13 +3299,11 @@ window.__ModuleLoader__.load({
             notify(`${t('error.create')} — ${error instanceof Error ? error.message : String(error)}`)
             return
           }
-          // Every level speaks: root-to-group order, each stored prompt kept
-          // verbatim, levels joined by one blank line. The Host snapshots this
-          // text for the Session; later edits to the group do not change it.
-          const prompt = ancestorsOf(group.id)
-            .map(entry => (typeof entry.prompt === 'string' ? entry.prompt : ''))
-            .filter(text => text.trim() !== '')
-            .join('\n\n')
+          // Every level speaks: root-to-group order, joined by a single space
+          // into one plain text with nothing added (see `assemblePrompt`). The
+          // Host snapshots this text for the Session; later edits to the group
+          // do not change it.
+          const prompt = assemblePrompt(ancestorsOf(group.id))
           try {
             // Persist the hidden prompt before opening the Session, so the
             // first message can never be sent without it.
@@ -2983,6 +3505,7 @@ window.__ModuleLoader__.load({
 
         const actions = {
           closeDialog,
+          closePromptDialog,
           openDialog,
           startSessionInGroup,
           runExecution,
@@ -3653,6 +4176,20 @@ window.__ModuleLoader__.load({
               onFallback: fallbackToWorkspace,
             }),
           }, TopicHost)
+        })
+
+        // The host owns this right-aligned seat on the blank-session Hero.
+        // No prompt means a null render, so the native row keeps its shape.
+        ctx.slots.inject('conversation.hero.options', function* () {
+          yield ctx.slots.register({
+            name: 'conversation.hero.options',
+            id: 'workspace-magic.prompts',
+            locale: NS,
+            inject: () => ({
+              hooks: { groups: groups.store },
+              actions,
+            }),
+          }, PromptViewButton)
         })
       },
     }

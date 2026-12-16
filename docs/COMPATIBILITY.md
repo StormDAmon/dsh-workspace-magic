@@ -54,6 +54,7 @@
 | **client primitives 逐名解构** | `require('@deepseek-ai/dsh-client-ui-primitives')` 约 22 个导出：Button、Icon*(15 个)、Menu、Modal、StateDot、Toast、Tooltip、relativeTime | ⚠️ **头号风险** | 任一导出改名/移除 → factory 抛错 → 整个插件不激活（控制台 `slot entry crashed in '<slot>'`），全部功能一起消失 |
 | **原生列表区 DOM 挂钩**（神奇分组视图） | `[data-sidebar-list-area]`、`[data-sidebar-scrollport]`、`[data-sidebar-workspace-header]` 三个属性选择器，以及 `react-dom` 的 `createPortal`；依赖 React portal 与原生列表同座位 | ⚠️ **较脆** | 属性改名或结构变化 → 找不到列表区 → 自动切回原生「按工作区」并提示（不抛错）；`react-dom` 不在共享模块表 → 同样切回并提示 |
 | **`Menu` 原型包装**（视图选项入口） | 插件 active 期间替换共享 `primitives.Menu` 导出，只给带 `group-by`/`workspace-tree`/`flat` id 的菜单补「神奇分组」和「活动置顶」两行；卸载体还原 | ⚠️ **中等** | 导出不可写 → 无入口、其余功能照常；菜单结构大改 → 包装器不激活（不抛错） |
+| **工作区 `path` 字段**（工作区按目录嵌套） | 读取 `workspaces.list` 快照里每个条目的 `path` 与 `workspaceId`，用与原生「按工作区树」相同的 `owningParentFolder` 规则（最近祖先优先、区分大小写、Windows 分隔符归一化）把子目录工作区挂到父工作区下 | ✅ 基本达标 | `path` 缺失或非字符串 → 该工作区退化为根节点平铺，其余照常；字段改名 → 全部工作区平铺（等于原行为），不抛错 |
 | 装饰性 slot seat | `contextMenu.icon`、`shell.overlay` | ✅ 基本达标 | slot 改名 → 注册落空 → 静默失效，不崩 |
 | client inject 模块名 | `package.json → dsh.client.inject` 5 项（connection、locale、context-menu、slots、workspace） | ✅ 基本达标 | 实践文档确认 inject 只排序不加载；与全部官方 client 插件同款机制 |
 | 路由宿主面 | Host `ctx.inject(['connection'])` + `connection.fetch.register`（owner-only） | ✅ 已达标 | 声明式注入：Connection 缺失则插件保持加载并告警，不抛 |
