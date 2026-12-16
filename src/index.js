@@ -1,5 +1,5 @@
 /**
- * Host half of `@local/dsh-workspace-magic`.
+ * Host half of `dsh-workspace-magic`.
  *
  * Owns the durable group document and one owner-only JSON endpoint the browser
  * half calls. Groups are application data (how a person arranges sessions into
@@ -12,13 +12,15 @@
  * other principal. Without a Connection service the plugin stays loaded and
  * warns instead of throwing, so a headless composition still boots.
  *
- * @module @local/dsh-workspace-magic
+ * @module dsh-workspace-magic
  */
 
 import { randomUUID } from 'node:crypto'
-import { readRun, startBackgroundRun } from './executions.js'
+import { MAX_RETAINED_RUNS, readRun, startBackgroundRun } from './executions.js'
 import { readFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { mkdir, readdir, stat } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { GroupStore } from './store.js'
 
 /** Absolute route the browser half calls. */
@@ -428,6 +430,109 @@ const OPERATIONS = {
     }
   },
 
+  /**
+   * List one directory level for the execution editor's insert-file picker.
+   * Both files and directories are returned, so the operator can insert either
+   * a file's path or a folder's path into the command textarea.
+   */
+  listEntries(payload) {
+    return {
+      run: async () => {
+        const home = homedir()
+        let target = typeof payload.path === 'string' && payload.path.trim() !== ''
+          ? payload.path.trim()
+          : home
+        if (target === '~') target = home
+        else if (target.startsWith('~/') || target.startsWith('~\\')) target = join(home, target.slice(2))
+        if (!isAbsolute(target)) {
+          throw new OpError('unreadable', `cannot list "${target}": not an absolute path`)
+        }
+        let info
+        try {
+          info = await stat(target)
+        } catch (error) {
+          throw new OpError('unreadable', error instanceof Error ? error.message : String(error))
+        }
+        // A typed full file path selects that file in its parent directory,
+        // so navigating to a file behaves like picking it from the list.
+        let selected
+        if (!info.isDirectory()) {
+          if (!info.isFile()) throw new OpError('not-a-directory', `not a directory: ${target}`)
+          selected = target
+          target = dirname(target)
+        }
+        let dirents
+        try {
+          dirents = await readdir(target, { withFileTypes: true })
+        } catch (error) {
+          throw new OpError('unreadable', error instanceof Error ? error.message : String(error))
+        }
+        const entries = []
+        for (const dirent of dirents) {
+          let kind = dirent.isDirectory() ? 'directory' : dirent.isFile() ? 'file' : undefined
+          if (dirent.isSymbolicLink()) {
+            try {
+              const followed = await stat(join(target, dirent.name))
+              kind = followed.isDirectory() ? 'directory' : followed.isFile() ? 'file' : undefined
+            } catch {
+              continue
+            }
+          }
+          if (kind === undefined) continue
+          entries.push({
+            name: dirent.name,
+            path: join(target, dirent.name),
+            kind,
+            hidden: dirent.name.startsWith('.'),
+          })
+        }
+        entries.sort((left, right) => {
+          if (left.kind !== right.kind) return left.kind === 'directory' ? -1 : 1
+          return left.name.localeCompare(right.name)
+        })
+        const crumbs = []
+        let cursor = target
+        for (;;) {
+          const parent = dirname(cursor)
+          crumbs.unshift({ name: parent === cursor ? cursor : basename(cursor), path: cursor })
+          if (parent === cursor) break
+          cursor = parent
+        }
+        return { path: target, home, crumbs, entries, selected }
+      },
+    }
+  },
+
+  /**
+   * List one directory level for the execution editor's working-directory
+   * picker. The shipped in-app browser dialog consumes this shape: child
+   * directories only, each with a `hidden` flag, plus the breadcrumb ancestry
+   * and the home anchor. When the Host has composed the directory-picker
+   * browse backend we delegate to it; a native-only deployment falls back to
+   * the Host filesystem so the in-app dialog still works.
+   */
+  directoryList(payload) {
+    return {
+      run: async (_document, context) => ({
+        listing: await context.listDirectoryLevel(typeof payload.path === 'string' ? payload.path : undefined),
+      }),
+    }
+  },
+
+  directoryCreate(payload) {
+    if (typeof payload.path !== 'string' || payload.path === '') {
+      throw new OpError('invalid-argument', 'path must be a string')
+    }
+    if (typeof payload.name !== 'string' || payload.name.trim() === '') {
+      throw new OpError('invalid-argument', 'name must be a string')
+    }
+    return {
+      run: async (_document, context) => ({
+        path: await context.createDirectoryLevel(payload.path, payload.name),
+      }),
+    }
+  },
+
   addSession(payload) {
     const sessionId = requireText(payload.sessionId, 'sessionId', 200)
     const prompt = optionalText(payload.prompt, 'prompt', MAX_SESSION_PROMPT_LENGTH)
@@ -491,7 +596,7 @@ function json(value, status = 200) {
  * @param {Request} request - POSTed JSON body naming one operation.
  * @returns {Promise<Response>} the JSON answer.
  */
-async function serve(store, request) {
+async function serve(store, request, context = runContext) {
   if (request.method !== 'POST') return json({ ok: false, code: 'method-not-allowed', message: 'use POST' }, 405)
   let body
   try {
@@ -510,7 +615,7 @@ async function serve(store, request) {
     const prepared = operation(body)
     if (prepared.run !== undefined) {
       const document = await store.read()
-      const value = await prepared.run(document, runContext)
+      const value = await prepared.run(document, context)
       return json({ ok: true, value: { ...stateValue(document), ...value } })
     }
     if (prepared.read === true) {
@@ -537,6 +642,85 @@ function stateValue(document) {
 }
 
 /**
+ * Fallback browser-directory listing for deployments whose directory-picker
+ * backend is native-only (no `browse` capability). Mirrors the shipped browse
+ * contract: fully qualified absolute paths only, directories only, hidden
+ * entries flagged, ancestry breadcrumbs, and a bounded level.
+ */
+async function listDirectoryFallback(requested) {
+  const home = homedir()
+  let input = requested === undefined ? '' : String(requested).trim()
+  if (input === '~') input = home
+  else if (input.startsWith('~/') || input.startsWith('~\\')) input = join(home, input.slice(2))
+  if (input !== '' && !isAbsolute(input)) {
+    throw new OpError('unreadable', `cannot list "${input}": not an absolute path`)
+  }
+  const target = resolve(input === '' ? home : input)
+  let info
+  try {
+    info = await stat(target)
+  } catch (error) {
+    throw new OpError('unreadable', error instanceof Error ? error.message : String(error))
+  }
+  if (!info.isDirectory()) throw new OpError('not-a-directory', `not a directory: ${target}`)
+  let dirents
+  try {
+    dirents = await readdir(target, { withFileTypes: true })
+  } catch (error) {
+    throw new OpError('unreadable', error instanceof Error ? error.message : String(error))
+  }
+  const entries = []
+  let truncated = false
+  for (const dirent of dirents) {
+    let isDirectory = dirent.isDirectory()
+    if (!isDirectory && dirent.isSymbolicLink()) {
+      try {
+        isDirectory = (await stat(join(target, dirent.name))).isDirectory()
+      } catch {
+        continue
+      }
+    }
+    if (!isDirectory) continue
+    if (entries.length >= 1000) {
+      truncated = true
+      break
+    }
+    entries.push({
+      name: dirent.name,
+      path: join(target, dirent.name),
+      hidden: dirent.name.startsWith('.'),
+    })
+  }
+  entries.sort((left, right) => left.name.localeCompare(right.name))
+  const crumbs = []
+  let cursor = target
+  for (;;) {
+    const parent = dirname(cursor)
+    crumbs.unshift({ name: parent === cursor ? cursor : basename(cursor), path: cursor, hidden: false })
+    if (parent === cursor) break
+    cursor = parent
+  }
+  return { path: target, home, crumbs, entries, truncated }
+}
+
+/** Fallback child-directory creation for a native-only picker deployment. */
+async function createDirectoryFallback(parent, name) {
+  if (!isAbsolute(parent)) {
+    throw new OpError('create-failed', `cannot create under "${parent}": not an absolute path`)
+  }
+  if (name.trim() === '' || name === '.' || name === '..' || /[/\\]/.test(name)) {
+    throw new OpError('create-failed', `"${name}" is not a single path segment`)
+  }
+  const target = join(resolve(parent), name)
+  try {
+    await mkdir(target)
+    return target
+  } catch (error) {
+    throw new OpError('create-failed', error instanceof Error ? error.message : String(error))
+  }
+}
+
+/**
  * Background execution runs kept by the Host for the life of the process.
  * They are deliberately in memory: a run ends with the process it belongs to,
  * and the browser polls `executionRun` while its page is open to learn when a
@@ -545,6 +729,7 @@ function stateValue(document) {
 const runs = new Map()
 
 const runContext = {
+  runs,
   startBackgroundRun: execution => startBackgroundRun(execution, runs),
   getRun: id => readRun(id, runs),
 }
@@ -555,6 +740,41 @@ const runContext = {
  */
 export function apply(ctx) {
   const store = new GroupStore(join(dshHome(), 'workspace-magic', 'groups.json'))
+  const hostContext = {
+    ...runContext,
+    listDirectoryLevel: async (path) => {
+      const picker = ctx.get('directoryPicker')
+      let capability
+      try {
+        capability = typeof picker?.capability === 'function' ? picker.capability() : undefined
+      } catch {
+        capability = undefined
+      }
+      const requested = typeof path === 'string' && path.trim() !== '' ? path.trim() : undefined
+      if (capability?.kind === 'browse') {
+        const listing = await capability.list(requested)
+        return {
+          path: listing.path,
+          home: listing.home,
+          crumbs: listing.crumbs ?? [],
+          entries: listing.entries ?? [],
+          truncated: listing.truncated === true,
+        }
+      }
+      return listDirectoryFallback(requested)
+    },
+    createDirectoryLevel: async (parent, name) => {
+      const picker = ctx.get('directoryPicker')
+      let capability
+      try {
+        capability = typeof picker?.capability === 'function' ? picker.capability() : undefined
+      } catch {
+        capability = undefined
+      }
+      if (capability?.kind === 'browse') return capability.createDirectory(parent, name)
+      return createDirectoryFallback(parent, name)
+    },
+  }
   // Prompt assembly is synchronous, so the document must already be in memory
   // before the first Session assembles its system prompt.
   try {
@@ -580,7 +800,7 @@ export function apply(ctx) {
       path: ROUTE_PATH,
       methods: ['POST'],
       requestBody: 'buffered',
-      fetch: request => serve(store, request),
+      fetch: request => serve(store, request, hostContext),
     }), `workspace-magic: ${ROUTE_PATH}`)
     // The browser can be interactive before this row finishes activating, and
     // the difference between "not yet registered" and "never registered" is

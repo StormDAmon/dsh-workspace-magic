@@ -1,5 +1,5 @@
 /**
- * Durable group store for `@local/dsh-workspace-magic`.
+ * Durable group store for `dsh-workspace-magic`.
  *
  * Groups are plugin-owned application data, not session events: they describe
  * how a person arranges sessions and which starter prompt opens a session in
@@ -7,7 +7,7 @@
  * every mutation is written atomically (temp file + rename) so a crash cannot
  * leave a half-written document behind.
  *
- * @module @local/dsh-workspace-magic/store
+ * @module dsh-workspace-magic/store
  */
 
 import { readFileSync } from 'node:fs'

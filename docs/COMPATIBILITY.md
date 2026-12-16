@@ -51,9 +51,9 @@
 
 | 层 | 引用 | 前瞻兼容现状 | 失败模式（若宿主变更） |
 |---|---|---|---|
-| **client primitives 逐名解构** | `require('@deepseek-ai/dsh-client-ui-primitives')` 约 15 个导出：Button、Icon*(6 个)、Menu、Modal、StateDot、Toast、Tooltip、relativeTime | ⚠️ **头号风险** | 任一导出改名/移除 → factory 抛错 → 整个插件不激活（控制台 `slot entry crashed in '<slot>'`），全部功能一起消失 |
-| **原生列表区 DOM 挂钩**（课题分组视图） | `[data-sidebar-list-area]`、`[data-sidebar-scrollport]`、`[data-sidebar-workspace-header]` 三个属性选择器，以及 `react-dom` 的 `createPortal`；依赖 React portal 与原生列表同座位 | ⚠️ **较脆** | 属性改名或结构变化 → 找不到列表区 → 自动切回原生「按工作区」并提示（不抛错）；`react-dom` 不在共享模块表 → 同样切回并提示 |
-| **`Menu` 原型包装**（视图选项入口） | 插件 active 期间替换共享 `primitives.Menu` 导出，只给带 `group-by`/`workspace-tree`/`flat` id 的菜单补一行；卸载体还原 | ⚠️ **中等** | 导出不可写 → 无入口、其余功能照常；菜单结构大改 → 包装器不激活（不抛错） |
+| **client primitives 逐名解构** | `require('@deepseek-ai/dsh-client-ui-primitives')` 约 22 个导出：Button、Icon*(15 个)、Menu、Modal、StateDot、Toast、Tooltip、relativeTime | ⚠️ **头号风险** | 任一导出改名/移除 → factory 抛错 → 整个插件不激活（控制台 `slot entry crashed in '<slot>'`），全部功能一起消失 |
+| **原生列表区 DOM 挂钩**（神奇分组视图） | `[data-sidebar-list-area]`、`[data-sidebar-scrollport]`、`[data-sidebar-workspace-header]` 三个属性选择器，以及 `react-dom` 的 `createPortal`；依赖 React portal 与原生列表同座位 | ⚠️ **较脆** | 属性改名或结构变化 → 找不到列表区 → 自动切回原生「按工作区」并提示（不抛错）；`react-dom` 不在共享模块表 → 同样切回并提示 |
+| **`Menu` 原型包装**（视图选项入口） | 插件 active 期间替换共享 `primitives.Menu` 导出，只给带 `group-by`/`workspace-tree`/`flat` id 的菜单补「神奇分组」和「活动置顶」两行；卸载体还原 | ⚠️ **中等** | 导出不可写 → 无入口、其余功能照常；菜单结构大改 → 包装器不激活（不抛错） |
 | 装饰性 slot seat | `contextMenu.icon`、`shell.overlay` | ✅ 基本达标 | slot 改名 → 注册落空 → 静默失效，不崩 |
 | client inject 模块名 | `package.json → dsh.client.inject` 5 项（connection、locale、context-menu、slots、workspace） | ✅ 基本达标 | 实践文档确认 inject 只排序不加载；与全部官方 client 插件同款机制 |
 | 路由宿主面 | Host `ctx.inject(['connection'])` + `connection.fetch.register`（owner-only） | ✅ 已达标 | 声明式注入：Connection 缺失则插件保持加载并告警，不抛 |
@@ -101,21 +101,21 @@ const P = {
 控件全部自持（把官方 primitives 的 `src/*.tsx` + `*.module.css` 拷贝改前缀），版本免疫
 最强，工作量也最大；可先做兜底、再逐步自持。
 
-### 4.3 课题分组挂载防御
+### 4.3 神奇分组挂载防御
 
 ✅ 已实施（2026-12-15）。
 
-课题分组不再抢占 `sidebar.workspaces` 单槽，而是保留原生浏览器、只替换列表区：
+神奇分组不再抢占 `sidebar.workspaces` 单槽，而是保留原生浏览器、只替换列表区：
 插件在 `shell.overlay` 挂一个宿主组件，用 `react-dom` 的 `createPortal` 把树投放
 到 `[data-sidebar-list-area]`，并用标记属性让原生列表正文暂时隐藏。防护点：
 
 - `require('react-dom')` 失败或没有 `createPortal` → 宿主退回原生「按工作区」视图（不再只是返回 `null`）；
-- 找不到 `[data-sidebar-list-area]`（列表区消失或属性改名）→ 自动切回原生「按工作区」视图并提示；侧栏折叠只是临时状态，保留课题分组模式并提示展开侧栏；
+- 找不到 `[data-sidebar-list-area]`（列表区消失或属性改名）→ 自动切回原生「按工作区」视图并提示；侧栏折叠只是临时状态，保留神奇分组模式并提示展开侧栏；
 - 通过 `MutationObserver` 跟踪结构变化，列表区丢失后重新检测并触发同一套退回；
 - 原生浏览器的分组方式由它的共享 store 句柄（`sidebar.workspaces` 条目上的 `store`，`create()` 固定返回原生浏览器使用的同一实例）写入 `workspace`，保证退回后看到的是原生「按工作区」而不是之前选过的分组方式；
 - 所有 `useContextMenu()`、标准 hooks 均以可选链取用 `getTriggerProps`，缺失时给空实现。
 
-效果：宿主调整列表区结构或模块表 → 自动切回原生「按工作区」视图并提示，不抛错；选择会被记住，刷新后不会再次进入有问题的课题分组视图。
+效果：宿主调整列表区结构或模块表 → 自动切回原生「按工作区」视图并提示，不抛错；选择会被记住，刷新后不会再次进入有问题的神奇分组视图。
 
 ### 4.4 README 增加「兼容策略」章节
 
@@ -154,16 +154,16 @@ surface 静默失效——用户必须知道插件正运行在未适配的版本
    - 3 个 DOM 标记属性：`data-sidebar-list-area`、`data-sidebar-scrollport`、
      `data-sidebar-workspace-header`；
    - `dsh.client.inject` 的 5 个模块名；
-   - primitives 的 15 个导出名；
+   - primitives 的 22 个导出名；
    - Host 面：`ctx.inject`、`ctx.effect`、`connection.fetch.register`、`ctx.get('uiWorkspace')`；
    - 数据文件不需要核对（自有格式）。
 4. **安装验证**：插件管理器安装/启用；拒载时看 `incompatible-version` 附带的
    `runtimeVersion` 与 `requirements` 字段。
 5. **运行验证**：浏览器控制台搜 `slot entry crashed`；GroupStore 读写各一次确认路由健康。
 
-## 6. 2026-12-15 排查记录：「切换到课题分组没有变化」
+## 6. 2026-12-15 排查记录：「切换到神奇分组没有变化」
 
-现象：视图选项菜单里点「课题分组」后界面毫无反应。
+现象：视图选项菜单里点「神奇分组」后界面毫无反应。
 
 机制（安装内 `dsh-client-ui-slots` 源码核实）：slot 条目渲染抛错时，
 `SlotErrorBoundary.componentDidCatch` 调 `reportEntryError(key, entry, error, { abdicate: true })`，
@@ -175,9 +175,9 @@ surface 静默失效——用户必须知道插件正运行在未适配的版本
 
 已落地的防护（同日）：
 
-- `TopicGuard` 错误边界包住课题视图：崩溃时撤下课题视图、切回原生「按工作区」视图并 toast 错误信息 +
+- `TopicGuard` 错误边界包住神奇视图：崩溃时撤下神奇视图、切回原生「按工作区」视图并 toast 错误信息 +
   控制台 `[wsm]` 前缀堆栈，条目不再被宿主弃用；
-- 渲染崩溃、找不到列表区、`react-dom` 不可用三种情况统一走同一个退回函数（先写原生 store、再切插件模式、最后提示）；侧栏折叠（`notice.topicRail`）保留课题分组模式只提示，不再误报为不可用；
+- 渲染崩溃、找不到列表区、`react-dom` 不可用三种情况统一走同一个退回函数（先写原生 store、再切插件模式、最后提示）；侧栏折叠（`notice.topicRail`）保留神奇分组模式只提示，不再误报为不可用；
 - `hostInfoSource` 改为惰性 `ctx.get('remote')?.$host`，避免 apply 时服务未就绪冻结为 undefined；
 - `TopicView` 数据访问全部加形状防御（`byId`/`workspaceItems`/`statusOf`），宿主快照结构变化时
   降级为本视图异常而非条目崩溃。
@@ -185,8 +185,8 @@ surface 静默失效——用户必须知道插件正运行在未适配的版本
 ## 7. 边界：什么情况仍需改代码
 
 - DSH **重命名或删除**任一被引用 slot / 导出 / 服务方法 → 按 4.2/4.3 降级显示，随后改代码跟进；
-- DSH **改变列表区 DOM 标记/结构或移除 `react-dom` 共享模块** → 课题分组自动切回原生「按工作区」视图并提示，需跟进适配；
-- DSH **改变共享 `Menu` 导出结构** → 视图选项菜单不再出现「课题分组」，其余功能照常，需跟进适配；
+- DSH **改变列表区 DOM 标记/结构或移除 `react-dom` 共享模块** → 神奇分组自动切回原生「按工作区」视图并提示，需跟进适配；
+- DSH **改变共享 `Menu` 导出结构** → 视图选项菜单不再出现「神奇分组」，其余功能照常，需跟进适配；
 - 数据模型想利用 DSH 新能力（如官方分组原语出现）→ 自主演进，与兼容无关。
 
 除以上情形外，插件的加载、路由、对话框、菜单在任意未来版本上都应保持可用。

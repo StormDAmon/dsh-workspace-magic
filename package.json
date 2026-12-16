@@ -1,9 +1,28 @@
 {
-  "name": "@local/dsh-workspace-magic",
-  "version": "0.3.0",
-  "private": true,
+  "name": "dsh-workspace-magic",
+  "version": "0.3.2",
   "type": "module",
   "description": "Nested workspace session groups with per-level starter prompts for DeepSeek Harness; every level's prompt is kept when a session starts.",
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "workspace",
+    "session-groups",
+    "sidebar"
+  ],
+  "homepage": "https://github.com/StormDAmon/dsh-workspace-magic#readme",
+  "bugs": {
+    "url": "https://github.com/StormDAmon/dsh-workspace-magic/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/StormDAmon/dsh-workspace-magic.git"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org"
+  },
   "main": "src/index.js",
   "exports": {
     ".": "./src/index.js",
@@ -18,7 +37,8 @@
     "locale",
     "docs",
     "icon.svg",
-    "README.md"
+    "README.md",
+    "README.en.md"
   ],
   "engines": {
     "dsh": ">=0.3.0-rc.1"

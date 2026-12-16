@@ -1,208 +1,154 @@
-# @local/dsh-workspace-magic
+# WorkspaceMagic
 
-Nested workspace session groups, each level with its own starter prompt, for
-DeepSeek Harness. Every level's prompt is kept: a session started in a group
-receives the prompts of **all** of its ancestor groups, outermost first, as
-hidden context for the model — the composer stays empty and the prompt is
-never shown in the conversation.
+简体中文 | [English](README.en.md)
 
-Groups ride entirely on the **shipped Workspace browser**: the native tree,
-its menus, its hover cards, and its dialogs stay in charge of the sidebar, and
-this plugin adds grouping through the seams that browser already declares —
-no slot replacement, no redrawn rows.
+[![GitHub](https://img.shields.io/badge/GitHub-StormDAmon%2Fdsh--workspace--magic-181717?logo=github&logoColor=white)](https://github.com/StormDAmon/dsh-workspace-magic)
+
+给 DeepSeek Harness 侧栏的会话加一层可嵌套的**分组**，并支持给每个分组设置**前置提示词**和按工作区/分组运行的**执行**。
+
+插件在 DSH 原生的 Workspace 浏览器上扩展：树形列表、右键菜单、悬停卡片和弹窗仍然由原生提供，只把侧栏列表区换成 `工作区 → 分组 → 子分组 → 会话` 的嵌套视图。安装后默认进入「神奇分组」视图，也可以随时在原生「视图选项 → 分组方式」里切回按工作区、按工作区树或单列表。
 
 ```
-Session right-click menu (topic-grouping view only)
-  ├─ Remove from group
-  └─ New group and move in…   (topic-grouping view only)
+视图选项 → 分组方式
+  ├─ 按工作区
+  ├─ 按工作区树
+  ├─ 单列表
+  └─ 神奇分组            ← 安装后默认，只替换列表区
 
-Workspace right-click menu (topic-grouping view only)
-  ├─ New group
-  ├─ New execution       (owned by the Workspace; name, command, working directory, run mode)
-  ├─ Manage executions…  (only when this Workspace has its own executions)
-  └─ Run ▸ <execution>   (only when this Workspace has its own executions)
+视图选项 → 排序方式
+  ├─ 手动排序
+  ├─ 最近更新
+  └─ 活动置顶            ← 安装后默认；工作中 / 待查看的会话永远置顶
 
-Group row right-click menu (topic-grouping view only)
-  ├─ New subgroup
-  ├─ New execution       (scoped to this group)
-  ├─ Manage executions…  (only when this group has executions)
-  ├─ Run ▸ <execution>   (only when this group has executions)
-  ├─ Edit               (name and starter prompt in one dialog)
-  └─ Delete group
-
-Executions
-  ├─ Name
-  ├─ Command            (shell command, or a bat command on Windows)
-  ├─ Working directory  (typed, or chosen through the directory picker)
-  └─ Run mode           (Sidebar terminal / Background; a background run
-                         raises a toast when it finishes)
-
-View options menu (分组方式)
-  ├─ By workspace
-  ├─ Workspace tree
-  ├─ One list
-  └─ Topic groups        (default after install; switch only the list body)
-
-Topic view (Workspace → Groups → Subgroups → Sessions, up to 8 levels, with
-  every session no group claims listed directly under its workspace;
-  the workspace row here mirrors the default view: hover triangle swap,
-  New Session button with shortcut hint, the same "…" workspace menu and
-  right-click menu, and the same hover card)
-  └─ the shipped view-options menu switches back to any shipped grouping mode
+神奇分组视图
+  工作区
+  ├─ 分组 A（自己的前置提示词）
+  │  ├─ 子分组 A1       ← 最多 8 层
+  │  └─ 会话
+  ├─ 分组 B
+  └─ 未进任何分组的会话  ← 直接列在工作区下，不显示「未分组」标题
 ```
 
-Starting a Session from a group opens a fresh Session in that Workspace with the
-prompts of the group and every ancestor level sent to the model as hidden
-context. The prompt is not put in the composer and does not appear as a
-conversation message; the prompt is snapshotted when the Session starts, so
-later edits to the group do not change it.
+## 功能概览
 
-## Where it appears
+- **嵌套分组**：每个工作区内可以建立任意数量的分组树，最多 8 层；同一层级不能重名。分组只能属于一个工作区，不会跨工作区共享会话。
+- **每层提示词**：在分组里新建会话时，当前分组以及所有上级分组的前置提示词会按「最外层 → 当前层」的顺序拼接，作为隐藏上下文发给模型。提示词不出现在输入框和对话记录里，且在会话创建时快照保存。
+- **会话管理**：右键会话可以移出分组、新建分组并移入；也可以直接把会话行拖到分组行或工作区行上。原生的重命名、置顶、分叉、复制 Session ID、归档等菜单项全部保留。
+- **活动置顶**：排序方式新增「活动置顶」，安装插件后默认选中。运行中（工作中）或等待确认 / 有未读完成结果（待查看）的会话永远排在各自列表最前面；其余会话保持原有顺序。可以在「视图选项 → 排序方式」切回原生的「手动排序」或「最近更新」。
+- **执行**：工作区或分组的右键菜单中可以新增执行（名称、指令、运行目录、运行方式）。执行可以在右侧栏终端里运行，也可以在后台运行，结束时弹出通知。
+- **原生体验**：搜索、折叠溢出、快捷键、悬停卡片、工作区行按钮和右键菜单保持原生；插件卸载后侧栏恢复安装前的样子。
 
-- **Session row menu** (topic-grouping view only): **Remove from group** and
-  **New group and move in…** (the dialog suggests the Session's title as the
-  group name). Those rows join the complete shipped Session menu — pin/unpin,
-  rename, mark read/unread, fork, Copy Session ID and archive/unarchive — so
-  right-clicking (or pressing Shift+F10 / the ContextMenu key on) a Session
-  row in the topic view opens the same shared menu as the default view. The
-  row's hover **…** button opens that same menu, and an open menu pins the
-  row's hover fill and hides its time label, like the shipped row. In every
-  shipped grouping mode the Session menu and its row stay exactly as shipped.
-- **Workspace row menu**: the **topic-grouping view** adds **New group** — one
-  dialog that names the group and (optionally) sets its starter prompt. The
-  new group is always created at the workspace's top level; there is no parent
-  picker. In every shipped grouping mode the workspace right-click
-  menu stays exactly as shipped, with no group-creation row.
-- **View options menu**: **Topic groups** joins the shipped grouping choices
-  (**By workspace**, **Workspace tree**, **One list**); picking it replaces
-  only the list body with this plugin's nested group tree view.
-  Sessions that no group claims are listed directly at the workspace's outer
-  level, with no heading of their own.
-  At every level that holds both groups and Sessions, groups come first:
-  subgroups sit above their parent group's own Session rows, and top-level
-  groups sit above the workspace's ungrouped Sessions.
-  The section header — title, search, view options and add-workspace — stays
-  exactly as shipped in both modes.
-- **Topic workspace row**: the workspace header inside the topic view offers
-  the same affordances as the default view's workspace row — the folder-to-
-  triangle hover swap, a hover-revealed **New Session** button (native
-  shortcut hint, gated by the same `session/create` access, runs the shipped
-  `startSession`), the hover-revealed **…** menu button and right-click, both
-  opening the same shared workspace menu (this plugin's **New group** plus
-  every shipped row), and the native hover card (title, `~`-abbreviated path,
-  creation time, copy path). An open menu pins the row's hover fill and hides
-  the hover card, exactly like the shipped rows.
-- **Group row menu**: inside the topic view a group row's right-click (or
-  Shift+F10 / ContextMenu key) opens this plugin's group menu: **New subgroup**
-  (the create dialog opens with that group as its parent), **Edit** (one
-  dialog for the group name and starter prompt), and
-  **Delete group** (a confirmation dialog; its sessions become ungrouped and
-  its subgroups move up one level). An open group menu pins the row's hover
-  fill and keeps its hover-revealed New Session button visible, like the
-  shipped rows.
-- **Session folding**: each group's Session list and each Workspace's
-  ungrouped list shows the first five conversations by default (blank drafts
-  do not count). **Show {n} more sessions** at the end unfolds ten more at a
-  time; once everything is visible it becomes **Show less** and returns the
-  list to its default height. Running Sessions, Sessions with running
-  subagents, Sessions awaiting the user, Sessions with an unacknowledged
-  completion, and the currently open Session are never folded away — they
-  raise the list's watermark to their position. Folding resets when the
-  Workspace or group it belongs to is collapsed.
-- **Unsent Sessions stay out of the list**: a Session created by New Session,
-  New Session in a group, or New group and move in… is a draft until its first
-  message is sent. It gets no row (and takes no fold slot) while it is still
-  blank, so clicking the button never adds a row by itself and switching focus
-  away from an unsent draft leaves nothing behind. The row appears once the
-  Session is established.
-- **Drag a Session row onto a group row** (topic view): the Session moves into
-  that group (leaving its previous one, placed at the top of the target list);
-  the hovered group row is highlighted as the drop target. Dropping a Session
-  row onto its Workspace header removes it from its group and returns it to
-  the Workspace's ungrouped list. Drops only work inside the Session's own
-  Workspace.
-- **Executions**: a Workspace row's right-click menu and a group row's
-  right-click menu both offer **New execution** — one dialog with a name, a
-  shell command (on Windows a bat command also works), a working directory
-  (typed directly, or filled by the **Browse** button through the Host
-  directory picker / in-app directory browser), and a run mode (**Sidebar
-  terminal** or **Background**). Executions belong to exactly the scope they
-  were created from: a Workspace's own executions appear only in the
-  Workspace menu and manager, while group executions appear only in their
-  group's menu and manager. Once a scope has its own executions, its menu also
-  offers **Manage executions** (a dialog listing them with Run, Edit, Delete
-  and New execution actions) and **Run** — a submenu listing every execution
-  of that scope; clicking one runs it immediately.
-  - **Sidebar terminal**: the command runs in a terminal tab on the right
-    sidebar (`cd <working directory> && <command>` in the shell), so its
-    output and interactivity stay visible. A Session is opened for the
-    execution's Workspace when none is on screen.
-  - **Background**: the Host starts the command as a child process in the
-    working directory and keeps its exit status and bounded output. The page
-    polls the run and, when it finishes, raises a floating toast with the name
-    and the exit code/signal.
-  - Executions are stored in the same `groups.json` document (`executions`),
-    so they survive restarts; deleting a group moves its executions back to
-    the Workspace's top level (Workspace-owned) instead of deleting them.
-- **Group prompt**: every group carries its own starter prompt; a group
-  whose prompt stays empty contributes nothing while the other levels still
-  do. The prompt is set in the create dialog and can be changed later from the
-  group row's right-click menu (**Edit**, together with the group name). A
-  prompt is only used for Sessions started from the group (or with **New group
-  and move in…**); moving an existing Session into a group does not add it.
+## 安装
 
-Rename, archive, fork, pin, Copy Session ID, drag reordering, content search
-and every other shipped row behaviour are untouched — this plugin adds
-grouping around them rather than replacing any of them.
+### 环境要求
 
-Starting a Session in a group — or moving an existing Session into one —
-places it at the **top** of that group's Session list; the Sessions already
-in the group keep their relative order.
+- DeepSeek Harness Web 或 Desktop，版本满足 `>=0.3.0-rc.1`。
+- 通过 DSH 的**插件管理器**安装时，需要可用的包管理器（CLI 环境为 `pnpm`）。
 
-## How it works
+### 在 DSH 里安装
 
-Outside topic mode the plugin adds nothing to the shipped Session rows: no
-row decoration and no Session or Workspace menu rows. Its only contributions
-there are the shared `shell.overlay` surface for its dialogs and notices and
-the "Topic groups" row in the view-options menu. The shipped browser keeps
-drawing every row. Unloading the plugin withdraws the menu rows, dialogs and
-the topic host; the sidebar never moved.
+1. 打开侧栏的 **Plugins（插件）** 页面。
+2. 点击 **Add plugin（添加插件）**。
+3. 输入包名 `dsh-workspace-magic`。
+4. 按界面提示完成安装，并在需要时点击 **Enable now（立即启用）**。
+5. 安装完成后侧栏默认显示「神奇分组」视图。如果没有自动出现，确认插件已启用后刷新页面，或在「视图选项 → 分组方式」里选择「神奇分组」。
 
-**Topic grouping** is the one deliberate exception: the shipped view-options
-menu's grouping list is fixed, so while this plugin is active the shared `Menu`
-  primitive is wrapped to add "Topic groups" as a fourth grouping row (only the
-  view-options menu carrying the shipped grouping heading is extended; every
-  other menu is passed through unchanged). Topic groups is the default view when
-  the plugin is installed: until the user explicitly picks a shipped grouping
-  row, the list body opens as this plugin's Workspace → Groups → Sessions tree.
-  Picking Topic groups does not replace the
-  shipped browser: the section header, search control, view-options menu and
-  add-workspace button remain mounted and untouched, and only the native list
-  body is hidden while this plugin's Workspace → Groups → Sessions tree is
-  portaled into the same list seat. Picking any shipped grouping row restores
-  the native body without a reload. An explicit choice is remembered in browser
-  storage while the plugin is active.
+### 卸载
 
-If the topic view cannot be shown — its render crashes, no session list area is
-found to replace, or `react-dom`'s portal is unavailable — the plugin switches
-back to the shipped **By workspace** grouping (both its own mode and the native
-browser's grouping) and says so in a toast. The switch is remembered, so a
-reload stays on the safe view. A folded sidebar is not treated as a failure; it
-keeps the topic mode and only asks you to widen the sidebar.
+在 **Plugins（插件）** 页面移除本插件即可。
 
-A failed group read costs no rows — it becomes one toast notice.
+卸载后菜单项、弹窗和神奇分组视图都会撤下，侧栏回到安装前的状态。分组数据仍然保存在磁盘上（见[数据与存储](#数据与存储)），需要彻底清除时手动删除即可。
 
-## Storage
+## 快速上手
 
-Groups are plugin application data, kept in `$DSH_HOME/workspace-magic/groups.json`
-and written atomically. Each record may name a parent group, so a Workspace
-holds a forest of group trees (at most 8 levels; nesting must stay inside one
-Workspace and can never form a cycle — the Host refuses such writes, and a
-corrupt document decodes with broken links detached). The browser reads and
-writes them through an owner-only `/api/workspace-magic` Fetch route registered
-on the Connection service, so a group survives restarts while every Session log
-stays the sole record of a conversation. The same document keeps
-`sessionPrompts`: the prompt text snapshotted for each Session started from a
-group, keyed by Session id. A Session started from a group keeps its snapshot
-even if the group is later edited, moved, or deleted; moving an existing
-Session into a group adds no prompt.
+1. 安装并启用插件，侧栏默认进入「神奇分组」视图。
+2. **右键一个工作区 → 新增分组**，填写分组名称，按需填写这个分组的前置提示词。
+3. 鼠标悬停在分组行上，点击出现的 **新会话** 按钮。新建的会话会带上该分组和全部上级分组的提示词，输入框保持空白。
+4. 把已有会话放进分组：
+   - 右键会话 → **新增分组并移入…**；
+   - 或直接拖动会话行到目标分组行。
+5. 右键分组行 → **修改** 可以改名称和提示词；**新增分组** 会在该分组下建子分组；**删除分组** 会删除分组本身。
+6. 在「视图选项 → 分组方式」里可以随时切回原生的「按工作区」「按工作区树」或「单列表」。
+
+## 详细用法
+
+### 分组与视图
+
+- 安装后默认使用「神奇分组」视图，只替换侧栏的列表区；上方的标题栏、搜索、视图选项和新建工作区按钮保持原样。
+- 切换回任何一种原生分组方式后，原生列表原样恢复，插件不会在原生视图里添加分组的菜单项或装饰。你显式选择过的原生分组方式会被记住。
+- 同一层里分组总是排在会话前面：工作区下先列顶级分组、再列未分组会话；分组下先列子分组、再列该分组自己的会话。
+- 没有进入任何分组的会话直接平铺在工作区下，不显示「未分组」标题。
+- 分组和未分组会话列表默认只显示前 5 个会话（未发送的空草稿不计数），末尾的「展开其余 N 个会话」每次多展开 10 个。只要列表里露出非活动会话（既不是工作中——运行中或子智能体仍在运行——也不是待查看——等待用户确认或有未验收完成结果），底部就会显示「收起」；点击后把所有非活动会话折叠进去，只保留工作中、待查看的会话，仍可用「展开其余 N 个会话」重新展开。工作中、待查看的会话不会被折叠。
+- 分组层级最多 8 层，不能把分组移进自己的子树；同一层级重名会被拦下。
+- 如果神奇分组视图无法显示（渲染出错、找不到列表区等），插件会自动切回原生「按工作区」视图并提示，刷新后仍保持在原生视图。
+
+### 分组提示词
+
+- 每个分组可以有一条前置提示词。某层留空时跳过该层，不影响其他层。
+- 在分组里点击「新会话」时，提示词按「最外层 → 当前层」拼接，写入宿主侧的系统提示词分段，只给模型看；不会出现在输入框、对话消息或系统提示词的可见更新行里。
+- 提示词在会话创建时快照保存。之后修改、移动或删除分组，不会改变已创建会话的提示词。
+- 把已有会话移入分组不会补加提示词。只有从分组新建的会话才使用提示词。
+
+### 会话管理
+
+- 在神奇分组视图中，右键会话行（或 Shift+F10 / ContextMenu 键）打开原生会话菜单，并多了 **移出分组** 和 **新增分组并移入…** 两项。
+- 悬停会话行出现原生同款的 **…** 按钮，打开的也是同一个菜单。
+- 把会话行拖到本工作区的任意分组行上松开，会话移入该分组，并排在目标分组顶部；拖到工作区行上松开，会话移出分组、回到未分组列表。拖动只改变分组归属，不改变会话顺序，也不能跨工作区拖动。
+- 一个会话同一时间只属于一个分组；移入新分组时会自动离开原分组。
+- 已归档的会话行在神奇分组视图里不可打开，取消归档后才能查看。
+- 神奇分组视图不提供会话拖拽排序，需要排序时切回原生分组视图。
+- 「视图选项 → 排序方式」里的「活动置顶」会把工作中（运行中或仍有子智能体在运行）和待查看（等待用户确认、有未验收完成结果）的会话实时移到分组会话列表和未分组会话列表的顶部；这些状态结束后，会话回到其余会话中的原有位置。
+
+### 执行
+
+工作区行和分组行的右键菜单都可以 **新增执行**，配置包括：
+
+- **名称**
+- **指令**：shell 指令，Windows 上也可以填 bat 指令
+- **运行目录**：可以直接输入，也可以点「浏览」选择
+- **运行方式**：
+  - **侧边栏终端运行**：在右侧栏终端标签页中执行 `cd <运行目录> && <指令>`；如果当前屏幕上没有该工作区的会话，会先打开一个会话。
+  - **后台运行**：由宿主以子进程方式启动，页面轮询运行状态，结束时弹出悬浮通知，显示成功或退出码/信号。
+
+执行归属于创建它的范围：工作区创建的执行只出现在工作区菜单里，分组创建的执行只出现在该分组菜单里。某个范围已有执行时，右键菜单会多出 **管理执行**（列出并新增、修改、删除、运行）和 **执行 ▸ <名称>** 子菜单（单击即运行）。
+
+同一条执行可以同时运行多次，不会相互限制或禁用；每次后台运行各自轮询状态并弹出完成通知。
+
+删除分组时，该分组的执行不会删除，而是回到工作区顶层，成为工作区级执行。
+
+### 与原生功能的关系
+
+- 搜索、会话与工作区拖拽排序、快捷键、悬停卡片、行内按钮、状态点和相对时间仍由原生侧栏提供。
+- 原生分组方式下的会话行、会话菜单和工作区菜单保持原样，不添加任何分组入口。
+- 分组入口只在「神奇分组」视图的右键菜单里提供。
+
+## 数据与存储
+
+- 分组、会话提示词快照和执行配置保存在 `$DSH_HOME/workspace-magic/groups.json`，写入时使用「临时文件 + rename」原子落盘，重启后仍然存在。
+- `$DSH_HOME` 未设置时，默认使用用户目录下的 `.dsh`。
+- 浏览器通过 `/api/workspace-magic` 读写这些数据；该路由只对 owner 开放，其他调用方一律收到 403。
+- 分组只保存组织关系和提示词快照，对话内容仍保存在各自的 Session 日志里。
+
+## 兼容性
+
+- `engines.dsh` 使用下界 `>=0.3.0-rc.1`，不会因为 DSH 发布更高版本而在版本门禁处被拒绝。
+- 当前代码以 `0.3.0-rc.2` 为适配基准；检测到运行版本不一致时，插件会以兼容模式继续运行并提示功能可能不完整。
+- 如果宿主修改或移除了被引用的列表区结构、菜单或共享组件，插件会尽量降级：神奇分组视图自动切回原生「按工作区」并提示，其余功能尽可能继续可用。细节见 [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)。
+
+## 已知限制
+
+- 分组必须属于一个已登记的工作区；删除工作区后，其分组仍留在数据文件里但不再显示。
+- 分组不能跨工作区共享会话。
+- 分组只能在「神奇分组」视图里使用；原生视图不显示分组。
+- 「神奇分组」视图里不支持原生拖拽排序，但支持把会话拖到分组或工作区上来改变归属。
+- 侧栏折叠时无法显示神奇分组，展开侧栏即可。
+- 没有 `session/create` 权限时，「新会话」按钮会按原生逻辑隐藏。
+
+## 更多文档
+
+- [docs/DETAIL.md](docs/DETAIL.md)：完整功能与行为细节（中文）
+- [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)：兼容性设计、风险点与升级核对流程
+
+## 许可
+
+MIT

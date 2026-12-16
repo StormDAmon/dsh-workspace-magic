@@ -1,5 +1,5 @@
 /**
- * Execution runner and record helpers for `@local/dsh-workspace-magic`'s Host
+ * Execution runner and record helpers for `dsh-workspace-magic`'s Host
  * half. Kept in its own module so the group store stays focused on durable
  * documents and the route can serve both halves with one import.
  *
@@ -9,7 +9,7 @@
  * browser (they need a live terminal) and only persist their configuration in
  * the group document.
  *
- * @module @local/dsh-workspace-magic/executions
+ * @module dsh-workspace-magic/executions
  */
 
 import { randomUUID } from 'node:crypto'
@@ -40,7 +40,8 @@ export function startBackgroundRun(execution, runs) {
   }
   runs.set(record.id, record)
   while (runs.size > MAX_RETAINED_RUNS) {
-    const oldest = [...runs.values()].find(entry => entry.status !== 'running') ?? [...runs.values()][0]
+    // Never evict a live run: the running guard and the menus depend on it.
+    const oldest = [...runs.values()].find(entry => entry.status !== 'running')
     if (oldest === undefined) break
     runs.delete(oldest.id)
   }

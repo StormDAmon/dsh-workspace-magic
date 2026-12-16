@@ -3,4 +3,4 @@
 # discovered from `dsh.client` and mounted by the web boot graph.
 - insert:
     - id: workspace-magic
-      name: '@local/dsh-workspace-magic'
+      name: 'dsh-workspace-magic'

@@ -1,5 +1,5 @@
 /**
- * Browser half of `@local/dsh-workspace-magic` — composition A.
+ * Browser half of `dsh-workspace-magic` — composition A.
  *
  * Adds **nested group levels to sessions without replacing the shipped
  * Workspace browser**. The shipped tree draws Workspace → Sessions and offers
@@ -23,7 +23,7 @@
  *   copy).
  * - **View options menu**: the shipped grouping rows cannot gain a fourth
  *   mode, so the shared `Menu` primitive is wrapped while active and the
- *   group-by section gains "Topic groups". The shipped section header, search
+ *   group-by section gains "Magic groups". The shipped section header, search
  *   and add-workspace controls stay mounted and untouched; in topic mode this
  *   plugin portals its Workspace → Groups → Subgroups → Sessions tree into the
  *   shipped list seat and hides only that seat's native body; sessions no
@@ -44,7 +44,7 @@
  */
 
 window.__ModuleLoader__.load({
-  id: '@local/dsh-workspace-magic',
+  id: 'dsh-workspace-magic',
   factory: (require) => {
     const React = require('react')
     const {
@@ -62,10 +62,12 @@ window.__ModuleLoader__.load({
       IconChevronDownOutlineRegular,
       IconChevronRightOutlineRegular,
       IconCloseOutlineRegular,
+      IconDeliverDocRegular,
       IconEditOutlineRegular,
       IconEllipsisOutlineRegular, IconFolderOpenRegular,
       IconLayersOutlineRegular,
       IconNewChatOutlineRegular,
+      IconPinOutlineRegular,
       IconPlayOutlineRegular, IconSettingsOutlineRegular,
       IconPlusOutlineRegular, IconTriangleRightFillRegular,
       IconTrashOutlineRegular,
@@ -91,6 +93,11 @@ window.__ModuleLoader__.load({
      * mode stores `workspace`.
      */
     const VIEW_MODE_KEY = 'workspaceMagic.viewMode'
+    /**
+     * Browser-local flag for the topic view's session ordering. An absent
+     * flag means "activity first": the default after installing the plugin.
+     */
+    const ORDER_MODE_KEY = 'workspaceMagic.orderBy'
     /** Drag data type for a Session row dragged between groups inside the topic view. */
     const SESSION_GROUP_DRAG_TYPE = 'application/x-dsh-workspace-magic-session'
     /** How many times a 404 is retried before it means "no group endpoint". */
@@ -123,6 +130,16 @@ window.__ModuleLoader__.load({
       'exec.cwd': '运行目录',
       'exec.cwd.placeholder': '输入目录路径，或点击浏览选择',
       'exec.browse': '浏览',
+      'exec.insertFile': '插入文件',
+      'exec.insertFile.title': '选择文件或文件夹',
+      'exec.insertFile.confirm': '确定',
+      'exec.insertFile.hint': '点击文件选择它，或进入文件夹后点「确定」插入该文件夹路径。',
+      'exec.insertFile.selected': '已选择：{path}',
+      'exec.insertFile.showHidden': '显示隐藏文件',
+      'exec.insertFile.empty': '这个文件夹里没有可插入的文件',
+      'exec.insertFile.pathEditTitle': '点击编辑完整路径',
+      'exec.insertFile.pathInputAria': '完整路径',
+      'exec.insertFile.pathGo': '前往',
       'exec.mode': '运行方式',
       'exec.mode.terminal': '侧边栏终端运行',
       'exec.mode.background': '后台运行',
@@ -171,10 +188,10 @@ window.__ModuleLoader__.load({
       'error.save': '保存失败',
       'error.create': '新建会话失败',
       'error.group': '会话已创建，但加入分组失败',
-      'error.topicCrashed': '课题分组视图出错，已切换到「按工作区」视图',
-      'notice.topicRail': '侧栏当前处于折叠状态，展开侧栏后才能显示课题分组',
+      'error.topicCrashed': '神奇分组视图出错，已切换到「按工作区」视图',
+      'notice.topicRail': '侧栏当前处于折叠状态，展开侧栏后才能显示神奇分组',
       'notice.topicNoSeat': '没有找到可替换的会话列表区域，已切换到「按工作区」视图',
-      'notice.topicFallback': '课题分组视图无法显示，已切换到「按工作区」视图',
+      'notice.topicFallback': '神奇分组视图无法显示，已切换到「按工作区」视图',
       'error.duplicate': '同一层级里已有同名分组',
       'error.tooDeep': '分组最多嵌套 8 层',
       'error.invalidParent': '上级分组无效（不能是自身或自己的子分组）',
@@ -192,7 +209,8 @@ window.__ModuleLoader__.load({
       'delete.confirm': '删除',
       'save': '保存',
       'notice.compatMode': 'DeepSeek Harness 已更新到 {version}，本插件以兼容模式运行，功能可能不完整；请通知开发者尽快适配。',
-      'view.topic': '课题分组',
+      'view.topic': '神奇分组',
+      'order.active': '活动置顶',
       'topic.groupNew': '在「{name}」里新建会话',
       'topic.status.running': '运行中',
       'topic.status.unread': '未读',
@@ -239,6 +257,16 @@ window.__ModuleLoader__.load({
       'exec.cwd': 'Working directory',
       'exec.cwd.placeholder': 'Enter a directory path, or browse to choose one',
       'exec.browse': 'Browse',
+      'exec.insertFile': 'Insert file',
+      'exec.insertFile.title': 'Choose a file or folder',
+      'exec.insertFile.confirm': 'Insert',
+      'exec.insertFile.hint': 'Click a file to select it, or open a folder and confirm to insert the folder path.',
+      'exec.insertFile.selected': 'Selected: {path}',
+      'exec.insertFile.showHidden': 'Show hidden files',
+      'exec.insertFile.empty': 'No files or folders to insert here',
+      'exec.insertFile.pathEditTitle': 'Click to edit the full path',
+      'exec.insertFile.pathInputAria': 'Full path',
+      'exec.insertFile.pathGo': 'Go',
       'exec.mode': 'Run mode',
       'exec.mode.terminal': 'In the sidebar terminal',
       'exec.mode.background': 'In the background',
@@ -287,10 +315,10 @@ window.__ModuleLoader__.load({
       'error.save': 'Could not save',
       'error.create': 'Could not start the session',
       'error.group': 'The session started, but adding it to the group failed',
-      'error.topicCrashed': 'The topic groups view hit an error and switched to the WorkSpace view',
-      'notice.topicRail': 'The sidebar is collapsed; widen it to see topic groups',
+      'error.topicCrashed': 'The Magic groups view hit an error and switched to the WorkSpace view',
+      'notice.topicRail': 'The sidebar is collapsed; widen it to see Magic groups',
       'notice.topicNoSeat': 'No session list area was found to replace; switched to the WorkSpace view',
-      'notice.topicFallback': 'The topic groups view could not be shown; switched to the WorkSpace view',
+      'notice.topicFallback': 'The Magic groups view could not be shown; switched to the WorkSpace view',
       'error.duplicate': 'A group with that name already exists at this level',
       'error.tooDeep': 'Groups nest at most 8 levels deep',
       'error.invalidParent': 'Invalid parent group (it cannot be the group itself or one of its descendants)',
@@ -308,7 +336,8 @@ window.__ModuleLoader__.load({
       'delete.confirm': 'Delete',
       'save': 'Save',
       'notice.compatMode': 'DeepSeek Harness has updated to {version}; this plugin runs in compatibility mode and may be incomplete. Please ask the developer to adapt it.',
-      'view.topic': 'Topic groups',
+      'view.topic': 'Magic groups',
+      'order.active': 'Activity first',
       'topic.groupNew': 'New session in "{name}"',
       'topic.status.running': 'Running',
       'topic.status.unread': 'Unread',
@@ -364,6 +393,17 @@ window.__ModuleLoader__.load({
 /* The input's width:100% basis makes the row overfull; without flex:none the
    shared Button shrinks narrower than its label and the text wraps and clips. */
 .wsm-cwdBrowse{flex:none;white-space:nowrap}
+.wsm-fieldHead{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.wsm-fieldHead .wsm-fieldLabel{flex:1 1 auto;min-width:0}
+.wsm-insertFile{flex:none;white-space:nowrap}
+.wsm-pathRow{display:flex;align-items:center;gap:8px;min-width:0}
+.wsm-pathInput{flex:1 1 auto;min-width:0;height:36px}
+.wsm-pathButton{flex:1 1 auto;min-width:0;padding:0;border:0;border-radius:var(--dsw-radius-sm);background:transparent;text-align:left;font:inherit;font-size:12px;line-height:18px;cursor:text}
+.wsm-pathButton:hover{text-decoration:underline}
+.wsm-pathButton:focus-visible{outline:1px solid var(--dsw-alias-state-business-primary);outline-offset:2px}
+.wsm-pickIcon{flex:none;display:inline-flex;align-items:center;justify-content:center;color:var(--dsw-alias-label-tertiary)}
+.wsm-pickRow[data-selected='true']{background:var(--dsw-alias-interactive-bg-hover);box-shadow:inset 0 0 0 1px var(--dsw-alias-state-business-primary)}
+.wsm-checkRow{display:flex;align-items:center;gap:6px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary);cursor:pointer}
 .wsm-break{overflow-wrap:anywhere;word-break:break-all}
 .wsm-manageDialog.wsm-manageDialog{width:min(640px,100%)}
 .wsm-execRow{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:10px;border-bottom:0.5px solid var(--dsw-alias-border-l3)}
@@ -375,6 +415,7 @@ window.__ModuleLoader__.load({
 .wsm-execCwd{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .wsm-execCommand{font-size:12px;line-height:16px;color:var(--dsw-alias-label-secondary);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .wsm-execActions{flex:none;display:flex;align-items:center;gap:2px}
+.wsm-execDisabled{opacity:.4;cursor:not-allowed}
 .wsm-dirList{max-height:240px;overflow-y:auto}
 .wsm-confirmName{font-size:14px;line-height:22px;color:var(--dsw-alias-label-primary);overflow-wrap:anywhere}
 .wsm-pickRow{display:flex;align-items:center;gap:8px;min-height:32px;padding:0 8px;border:0;border-radius:var(--dsw-radius-sm);background:transparent;color:var(--dsw-alias-label-primary);text-align:left;font:inherit;font-size:13px;line-height:20px;cursor:pointer}
@@ -451,7 +492,7 @@ window.__ModuleLoader__.load({
    the parent group logo at every nesting level. Ungrouped Sessions stay
    flush with the Workspace's group rows. */
 .wsm-topicGroupBody>.wsm-topicSessionRow{padding-left:18px}
-.wsm-topicGroupBody>.wsm-topicOverflowButton{padding-left:42px}
+.wsm-topicGroupBody>.wsm-topicOverflowActions{padding-left:42px}
 @media (hover:hover){.wsm-topicSessionRow:hover{background:var(--dsw-alias-interactive-bg-hover)}}
 /* Like the shipped Session row: the hover/focus actions strip (the shared
    ellipsis menu button) appears on hover, focus-within and while its menu is
@@ -481,7 +522,8 @@ window.__ModuleLoader__.load({
 .wsm-topicPin{flex:none;color:var(--dsw-alias-label-tertiary);display:inline-flex}
 .wsm-topicBadge{flex:none;display:inline-flex;align-items:center;gap:3px;max-width:96px;color:var(--dsw-alias-label-tertiary)}
 .wsm-topicBadgeName{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px;line-height:16px}
-.wsm-topicOverflowButton{width:100%;height:28px;border:none;border-radius:var(--dsw-radius-sm);padding:0 6px 0 30px;background:transparent;cursor:pointer;text-align:left;font:inherit;font-size:12px;color:var(--dsw-alias-label-tertiary)}
+.wsm-topicOverflowActions{display:flex;align-items:center;gap:4px;min-width:0;padding-left:30px}
+.wsm-topicOverflowButton{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;height:28px;border:none;border-radius:var(--dsw-radius-sm);padding:0 6px;background:transparent;cursor:pointer;text-align:left;font:inherit;font-size:12px;color:var(--dsw-alias-label-tertiary);white-space:nowrap}
 @media (hover:hover){.wsm-topicOverflowButton:hover{color:var(--dsw-alias-label-secondary)}}
 .wsm-topicHover{display:flex;flex-direction:column;gap:8px}
 .wsm-topicHoverTitle{font-size:14px;line-height:20px;color:var(--dsw-alias-hovercard-label-primary);overflow-wrap:anywhere}
@@ -601,7 +643,7 @@ window.__ModuleLoader__.load({
      * the group row's context menu opens the edit and delete dialog here as
      * well. Edit changes the name and the starter prompt together.
      */
-    function GroupDialogs({ useRequest, useGroups, actions, t, browse }) {
+    function GroupDialogs({ useRequest, useGroups, actions, t, browse, renderFactorySlot }) {
       const request = useRequest(value => value)
       const groupsState = useGroups(state => state)
       const [name, setName] = useState('')
@@ -630,7 +672,7 @@ window.__ModuleLoader__.load({
       }
       if (request.kind === 'execution.create' || request.kind === 'execution.edit'
         || request.kind === 'execution.delete') {
-        return h(ExecutionEditorDialog, { request, useGroups, actions, t, browse })
+        return h(ExecutionEditorDialog, { request, useGroups, actions, t, browse, renderFactorySlot })
       }
       if (request.kind !== 'create' && request.kind !== 'edit'
         && request.kind !== 'delete') return null
@@ -798,69 +840,259 @@ window.__ModuleLoader__.load({
      * Host's directory picker when the deployment offers one and falls back to
      * an in-app directory listing otherwise.
      */
-    function ExecutionFields({ value, onChange, t, browse, submitRef }) {
+    function ExecutionFields({ value, onChange, t, browse, submitRef, renderFactorySlot }) {
       const idBase = useId()
-      const [pickerOpen, setPickerOpen] = useState(false)
+      const [browserOpen, setBrowserOpen] = useState(false)
       const [listing, setListing] = useState(null)
       const [browseLoading, setBrowseLoading] = useState(false)
       const [browseError, setBrowseError] = useState('')
-      const [browseBusy, setBrowseBusy] = useState(false)
+      const browseBusy = false
+      const [filePickerOpen, setFilePickerOpen] = useState(false)
+      const [fileListing, setFileListing] = useState(null)
+      const [fileLoading, setFileLoading] = useState(false)
+      const [fileError, setFileError] = useState('')
+      const [fileSelected, setFileSelected] = useState(null)
+      const [fileShowHidden, setFileShowHidden] = useState(false)
+      const [editingFilePath, setEditingFilePath] = useState(false)
+      const [filePathDraft, setFilePathDraft] = useState('')
+      const [filePathBusy, setFilePathBusy] = useState(false)
+      const [filePathError, setFilePathError] = useState('')
+      const [pendingCaret, setPendingCaret] = useState(null)
+      const commandRef = useRef(null)
+      const commandSelectionRef = useRef(null)
+      const fileRequestRef = useRef(0)
+      const browseStartRef = useRef(undefined)
       const fieldId = name => `${idBase}-${name}`
       const enterSubmits = (event) => {
         if (event.key !== 'Enter' || event.nativeEvent?.isComposing === true || event.keyCode === 229) return
         event.preventDefault()
         submitRef?.current?.()
       }
+      /** Remember the command textarea's selection so the picker can insert at its caret. */
+      const rememberCommandSelection = (event) => {
+        const target = event.currentTarget
+        if (typeof target.selectionStart !== 'number') return
+        commandSelectionRef.current = { start: target.selectionStart, end: target.selectionEnd }
+      }
+      /** Put the caret back into the command textarea after an insertion. */
+      useEffect(() => {
+        if (pendingCaret === null) return
+        const input = commandRef.current
+        if (input !== null) {
+          input.focus()
+          input.setSelectionRange(pendingCaret, pendingCaret)
+          commandSelectionRef.current = { start: pendingCaret, end: pendingCaret }
+        }
+        setPendingCaret(null)
+      }, [pendingCaret])
+      /** Replace the remembered selection with the picked path, or append at the caret. */
+      const insertCommandPath = (path) => {
+        const current = value.command
+        const selection = commandSelectionRef.current ?? {
+          start: current.length,
+          end: current.length,
+        }
+        const start = Math.max(0, Math.min(selection.start, current.length))
+        const end = Math.max(start, Math.min(selection.end, current.length))
+        onChange({ ...value, command: current.slice(0, start) + path + current.slice(end) })
+        setPendingCaret(start + path.length)
+      }
+      /** List one directory level with both files and folders for the insert-file picker. */
+      const loadFileEntries = async (path) => {
+        if (typeof browse?.listEntries !== 'function') {
+          setFileError(t('exec.error.browse'))
+          return t('exec.error.browse')
+        }
+        const request = ++fileRequestRef.current
+        setFileLoading(true)
+        setFileError('')
+        try {
+          const result = await browse.listEntries(path)
+          if (request !== fileRequestRef.current) return null
+          setFileListing(result)
+          setFileSelected(typeof result.selected === 'string' && result.selected !== '' ? result.selected : null)
+          return null
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error)
+          if (request !== fileRequestRef.current) return null
+          setFileListing(null)
+          setFileSelected(null)
+          setFileError(message)
+          return message
+        } finally {
+          if (request === fileRequestRef.current) setFileLoading(false)
+        }
+      }
+      /** Clicking the path toggles an inline editor seeded with the current path. */
+      const startEditingFilePath = () => {
+        setFilePathDraft(fileListing?.path ?? value.cwd)
+        setFilePathError('')
+        setEditingFilePath(true)
+      }
+      /** Leave the path editor without changing the listed directory. */
+      const cancelEditingFilePath = () => {
+        setEditingFilePath(false)
+        setFilePathDraft('')
+        setFilePathError('')
+      }
+      /** Navigate the picker to a directly typed full path (folder or file). */
+      const applyFilePath = async () => {
+        const next = filePathDraft.trim()
+        if (next === '' || filePathBusy) return
+        setFilePathBusy(true)
+        setFilePathError('')
+        try {
+          const failure = await loadFileEntries(next)
+          if (failure === null) {
+            setEditingFilePath(false)
+            setFilePathDraft('')
+          } else {
+            // Keep the input open with the host's reason beside it.
+            setFilePathError(failure)
+          }
+        } finally {
+          setFilePathBusy(false)
+        }
+      }
+      const openFilePicker = async () => {
+        const input = commandRef.current
+        if (input !== null && (document.activeElement === input || commandSelectionRef.current !== null)) {
+          commandSelectionRef.current = { start: input.selectionStart, end: input.selectionEnd }
+        }
+        setFilePickerOpen(true)
+        setFileListing(null)
+        setFileSelected(null)
+        setFileError('')
+        setEditingFilePath(false)
+        setFilePathDraft('')
+        setFilePathError('')
+        const startPath = value.cwd.trim() === '' ? undefined : value.cwd.trim()
+        await loadFileEntries(startPath)
+      }
+      const closeFilePicker = () => {
+        fileRequestRef.current += 1
+        setFilePickerOpen(false)
+        setFileLoading(false)
+        setFileError('')
+        setEditingFilePath(false)
+        setFilePathDraft('')
+        setFilePathError('')
+        setFilePathBusy(false)
+      }
+      const confirmFilePicker = () => {
+        const picked = fileSelected ?? fileListing?.path
+        if (typeof picked !== 'string' || picked === '') return
+        insertCommandPath(picked)
+        closeFilePicker()
+      }
       const loadListing = async (path) => {
-        if (typeof browse?.listDirectory !== 'function') {
+        if (typeof browse?.directoryList !== 'function') {
           setBrowseError(t('exec.error.browse'))
           return
         }
         setBrowseLoading(true)
         setBrowseError('')
         try {
-          setListing(await browse.listDirectory(path))
+          setListing(await browse.directoryList(path))
         } catch (error) {
           setBrowseError(error instanceof Error ? error.message : String(error))
         } finally {
           setBrowseLoading(false)
         }
       }
-      const openInAppBrowser = async (path) => {
-        setPickerOpen(true)
-        setListing(null)
-        await loadListing(path)
-      }
-      const chooseDirectory = async () => {
-        if (browseBusy) return
-        setBrowseBusy(true)
-        setBrowseError('')
-        const start = value.cwd.trim() === '' ? undefined : value.cwd.trim()
-        try {
-          if (typeof browse?.pickDirectory === 'function') {
-            const picked = await browse.pickDirectory()
-            if (typeof picked === 'string' && picked !== '') {
-              onChange({ ...value, cwd: picked })
-              return
-            }
-            // `null` means the operator dismissed the native chooser.
-            if (picked === null) return
-          }
-          await openInAppBrowser(start)
-        } catch {
-          // A deployment without a native chooser browses in the app instead.
-          await openInAppBrowser(start)
-        } finally {
-          setBrowseBusy(false)
-        }
-      }
-      const pickDir = (path) => {
-        onChange({ ...value, cwd: path })
-        setPickerOpen(false)
-      }
       const parentCrumb = listing !== null && Array.isArray(listing.crumbs) && listing.crumbs.length > 1
         ? listing.crumbs[listing.crumbs.length - 2]
         : undefined
+      const fileParentCrumb = fileListing !== null && Array.isArray(fileListing.crumbs) && fileListing.crumbs.length > 1
+        ? fileListing.crumbs[fileListing.crumbs.length - 2]
+        : undefined
+      /** Stable listing call for the shipped in-app directory dialog. */
+      const listDirectoryForDialog = useCallback((path) => browse.directoryList(
+        path === undefined ? browseStartRef.current : path,
+      ), [browse])
+      /** Stable creation call for the shipped in-app directory dialog. */
+      const createDirectoryForDialog = useCallback((path, name) => browse.directoryCreate(path, name), [browse])
+      /** Open the in-app directory browser (the shipped dialog, never an OS chooser). */
+      const openDirectoryBrowser = () => {
+        if (browseBusy) return
+        const cwd = value.cwd.trim()
+        browseStartRef.current = cwd === '' ? undefined : cwd
+        setBrowseError('')
+        setBrowserOpen(true)
+        // The shipped factory loads its own first level; priming here keeps
+        // the local fallback (when the factory is not registered) usable too.
+        setListing(null)
+        void loadListing(browseStartRef.current)
+      }
+      const closeDirectoryBrowser = () => {
+        setBrowserOpen(false)
+        setBrowseError('')
+      }
+      const acceptDirectory = (path) => {
+        onChange({ ...value, cwd: path })
+        setBrowserOpen(false)
+      }
+      const fallbackDirectoryBrowser = browserOpen
+        ? h(Modal, {
+          key: 'browser',
+          open: true,
+          title: t('exec.browse.title'),
+          closeLabel: t('close'),
+          onClose: closeDirectoryBrowser,
+          className: 'wsm-dialog',
+          contentClassName: 'wsm-dialogContent',
+          footer: [
+            h(Button, {
+              key: 'cancel',
+              variant: 'outline',
+              onClick: closeDirectoryBrowser,
+            }, t('cancel')),
+            h(Button, {
+              key: 'pick',
+              variant: 'primary',
+              disabled: listing === null,
+              onClick: () => { if (listing !== null) { onChange({ ...value, cwd: listing.path }); setBrowserOpen(false) } },
+            }, t('exec.browse.pick')),
+          ],
+        }, h('div', { className: 'wsm-form' }, [
+          h('div', { key: 'path', className: 'wsm-hint wsm-break' }, listing?.path ?? value.cwd),
+          browseError === ''
+            ? null
+            : h('div', { key: 'error', className: 'wsm-fieldError', role: 'alert' }, t('exec.browse.error', { message: browseError })),
+          browseLoading
+            ? h('div', { key: 'loading', className: 'wsm-hint' }, t('exec.browse.loading'))
+            : h('div', { key: 'list', className: 'wsm-pickList wsm-dirList' }, [
+              parentCrumb === undefined
+                ? null
+                : h('button', {
+                  key: 'up',
+                  type: 'button',
+                  className: 'wsm-pickRow',
+                  onClick: () => { void loadListing(parentCrumb.path) },
+                }, t('exec.browse.up')),
+              ...((listing?.entries ?? []).map(entry => h('button', {
+                key: entry.path,
+                type: 'button',
+                className: 'wsm-pickRow',
+                title: entry.path,
+                onClick: () => { void loadListing(entry.path) },
+              }, h('span', { className: 'wsm-pickTitle' }, entry.name)))),
+              listing !== null && (listing.entries ?? []).length === 0
+                ? h('div', { key: 'empty', className: 'wsm-hint' }, t('exec.browse.empty'))
+                : null,
+            ]),
+        ]))
+        : null
+      const directoryBrowser = typeof renderFactorySlot === 'function'
+        ? renderFactorySlot('directory.browser.dialog', {
+          open: browserOpen,
+          busy: browseBusy,
+          listDirectory: listDirectoryForDialog,
+          createDirectory: createDirectoryForDialog,
+          onOpen: acceptDirectory,
+          onClose: closeDirectoryBrowser,
+        }, { fallback: fallbackDirectoryBrowser })
+        : fallbackDirectoryBrowser
       return [
         h('div', { key: 'name', className: 'wsm-field' }, [
           h('label', { key: 'label', className: 'wsm-fieldLabel', htmlFor: fieldId('name') }, t('exec.name')),
@@ -879,9 +1111,23 @@ window.__ModuleLoader__.load({
           }),
         ]),
         h('div', { key: 'command', className: 'wsm-field' }, [
-          h('label', { key: 'label', className: 'wsm-fieldLabel', htmlFor: fieldId('command') }, t('exec.command')),
+          h('div', { key: 'head', className: 'wsm-fieldHead' }, [
+            h('label', { key: 'label', className: 'wsm-fieldLabel', htmlFor: fieldId('command') }, t('exec.command')),
+            h(Button, {
+              key: 'insert',
+              variant: 'outline',
+              size: 'sm',
+              className: 'wsm-insertFile',
+              icon: h(IconDeliverDocRegular, { size: 14 }),
+              // Keep the textarea focused (and its caret intact) while the
+              // picker opens; the click still fires.
+              onMouseDown: (event) => { event.preventDefault() },
+              onClick: () => { void openFilePicker() },
+            }, t('exec.insertFile')),
+          ]),
           h('textarea', {
             key: 'input',
+            ref: commandRef,
             id: fieldId('command'),
             className: 'wsm-textarea wsm-mono',
             value: value.command,
@@ -889,6 +1135,7 @@ window.__ModuleLoader__.load({
             placeholder: t('exec.command.placeholder'),
             spellCheck: false,
             'aria-required': 'true',
+            onSelect: rememberCommandSelection,
             onChange: (event) => { onChange({ ...value, command: event.target.value }) },
           }),
         ]),
@@ -914,7 +1161,7 @@ window.__ModuleLoader__.load({
               size: 'md',
               className: 'wsm-cwdBrowse',
               disabled: browseBusy,
-              onClick: () => { void chooseDirectory() },
+              onClick: openDirectoryBrowser,
             }, t('exec.browse')),
           ]),
         ]),
@@ -934,62 +1181,141 @@ window.__ModuleLoader__.load({
             ? h('div', { key: 'hint', className: 'wsm-hint' }, t('exec.mode.backgroundHint'))
             : null,
         ]),
-        pickerOpen
+        directoryBrowser,
+        filePickerOpen
           ? h(Modal, {
-            key: 'browser',
+            key: 'filePicker',
             open: true,
-            title: t('exec.browse.title'),
+            title: t('exec.insertFile.title'),
             closeLabel: t('close'),
-            onClose: () => { setPickerOpen(false); setBrowseError('') },
+            onClose: closeFilePicker,
             className: 'wsm-dialog',
             contentClassName: 'wsm-dialogContent',
             footer: [
               h(Button, {
                 key: 'cancel',
                 variant: 'outline',
-                onClick: () => { setPickerOpen(false); setBrowseError('') },
+                onClick: closeFilePicker,
               }, t('cancel')),
               h(Button, {
                 key: 'pick',
                 variant: 'primary',
-                disabled: listing === null,
-                onClick: () => { if (listing !== null) pickDir(listing.path) },
-              }, t('exec.browse.pick')),
+                disabled: fileLoading || (fileSelected === null && fileListing === null),
+                onClick: confirmFilePicker,
+              }, t('exec.insertFile.confirm')),
             ],
           }, h('div', { className: 'wsm-form' }, [
-            h('div', { key: 'path', className: 'wsm-hint wsm-break' }, listing?.path ?? value.cwd),
-            browseError === ''
+            editingFilePath
+              ? h('div', { key: 'pathEdit', className: 'wsm-pathRow' }, [
+                h('input', {
+                  key: 'input',
+                  className: 'wsm-input wsm-mono wsm-pathInput',
+                  type: 'text',
+                  value: filePathDraft,
+                  spellCheck: false,
+                  autoComplete: 'off',
+                  'aria-label': t('exec.insertFile.pathInputAria'),
+                  'data-modal-autofocus': '',
+                  disabled: filePathBusy,
+                  onChange: (event) => { setFilePathDraft(event.target.value) },
+                  onKeyDown: (event) => {
+                    if (event.nativeEvent?.isComposing === true || event.keyCode === 229) return
+                    if (event.key === 'Enter') {
+                      event.preventDefault()
+                      void applyFilePath()
+                    } else if (event.key === 'Escape') {
+                      event.preventDefault()
+                      event.stopPropagation()
+                      cancelEditingFilePath()
+                    }
+                  },
+                }),
+                h(Button, {
+                  key: 'go',
+                  variant: 'primary',
+                  size: 'md',
+                  className: 'wsm-cwdBrowse',
+                  disabled: filePathBusy || filePathDraft.trim() === '',
+                  onClick: () => { void applyFilePath() },
+                }, t('exec.insertFile.pathGo')),
+              ])
+              : h('button', {
+                key: 'path',
+                type: 'button',
+                className: 'wsm-pathButton wsm-hint wsm-break',
+                title: t('exec.insertFile.pathEditTitle'),
+                'aria-label': t('exec.insertFile.pathEditTitle'),
+                onClick: startEditingFilePath,
+              }, fileListing?.path ?? value.cwd),
+            filePathError === ''
               ? null
-              : h('div', { key: 'error', className: 'wsm-fieldError', role: 'alert' }, t('exec.browse.error', { message: browseError })),
-            browseLoading
+              : h('div', { key: 'pathError', className: 'wsm-fieldError', role: 'alert' }, filePathError),
+            h('div', { key: 'hint', className: 'wsm-hint' }, t('exec.insertFile.hint')),
+            fileError === ''
+              ? null
+              : h('div', { key: 'error', className: 'wsm-fieldError', role: 'alert' }, t('exec.browse.error', { message: fileError })),
+            fileLoading
               ? h('div', { key: 'loading', className: 'wsm-hint' }, t('exec.browse.loading'))
               : h('div', { key: 'list', className: 'wsm-pickList wsm-dirList' }, [
-                parentCrumb === undefined
+                fileParentCrumb === undefined
                   ? null
                   : h('button', {
                     key: 'up',
                     type: 'button',
                     className: 'wsm-pickRow',
-                    onClick: () => { void loadListing(parentCrumb.path) },
+                    onClick: () => { void loadFileEntries(fileParentCrumb.path) },
                   }, t('exec.browse.up')),
-                ...((listing?.entries ?? []).map(entry => h('button', {
-                  key: entry.path,
-                  type: 'button',
-                  className: 'wsm-pickRow',
-                  title: entry.path,
-                  onClick: () => { void loadListing(entry.path) },
-                }, h('span', { className: 'wsm-pickTitle' }, entry.name)))),
-                listing !== null && (listing.entries ?? []).length === 0
-                  ? h('div', { key: 'empty', className: 'wsm-hint' }, t('exec.browse.empty'))
+                ...((fileListing?.entries ?? [])
+                  .filter(entry => fileShowHidden || !entry.hidden)
+                  .map(entry => h('button', {
+                    key: entry.path,
+                    type: 'button',
+                    className: 'wsm-pickRow',
+                    title: entry.path,
+                    'data-selected': entry.kind === 'file' && fileSelected === entry.path ? 'true' : undefined,
+                    onClick: () => {
+                      if (entry.kind === 'directory') {
+                        void loadFileEntries(entry.path)
+                        return
+                      }
+                      setFileSelected(entry.path)
+                    },
+                    onDoubleClick: () => {
+                      if (entry.kind === 'file') {
+                        insertCommandPath(entry.path)
+                        closeFilePicker()
+                      }
+                    },
+                  }, [
+                    h('span', { key: 'icon', className: 'wsm-pickIcon' },
+                      entry.kind === 'directory'
+                        ? h(IconFolderOpenRegular, { size: 14 })
+                        : h(IconDeliverDocRegular, { size: 14 })),
+                    h('span', { key: 'name', className: 'wsm-pickTitle' }, entry.name),
+                  ]))),
+                fileListing !== null && (fileListing.entries ?? []).every(entry => fileShowHidden || !entry.hidden)
+                  ? h('div', { key: 'empty', className: 'wsm-hint' }, t('exec.insertFile.empty'))
                   : null,
               ]),
+            h('label', { key: 'hidden', className: 'wsm-checkRow' }, [
+              h('input', {
+                key: 'checkbox',
+                type: 'checkbox',
+                checked: fileShowHidden,
+                onChange: (event) => { setFileShowHidden(event.target.checked) },
+              }),
+              h('span', { key: 'text' }, t('exec.insertFile.showHidden')),
+            ]),
+            fileSelected === null
+              ? null
+              : h('div', { key: 'selected', className: 'wsm-hint wsm-break' }, t('exec.insertFile.selected', { path: fileSelected })),
           ]))
           : null,
       ]
     }
 
     /** Create, edit, or delete one execution configuration. */
-    function ExecutionEditorDialog({ request, useGroups, actions, t, browse }) {
+    function ExecutionEditorDialog({ request, useGroups, actions, t, browse, renderFactorySlot }) {
       const state = useGroups(current => current)
       const target = request.executionId === undefined
         ? undefined
@@ -1087,6 +1413,7 @@ window.__ModuleLoader__.load({
         t,
         browse,
         submitRef,
+        renderFactorySlot,
       })))
     }
 
@@ -1230,7 +1557,7 @@ window.__ModuleLoader__.load({
 
       componentDidCatch(error, info) {
         // Distinct prefix: findable in a busy console with Cmd-F "wsm".
-        console.error('[wsm] 课题分组渲染崩溃：', error, info?.componentStack ?? '')
+        console.error('[wsm] 神奇分组渲染崩溃：', error, info?.componentStack ?? '')
         this.props.onCrash?.(error instanceof Error ? error.message : String(error))
       }
 
@@ -1687,8 +2014,9 @@ window.__ModuleLoader__.load({
      * only while topic mode is on. The native header and its three controls
      * are never replaced.
      */
-    function TopicHost({ useMode, useContextMenu, useSessions, useWorkspaces, useSessionStatus, useMenuFacts, useHostInfo, usePanelInfo, groups, actions, notify, onFallback, t }) {
+    function TopicHost({ useMode, useOrder, useContextMenu, useSessions, useWorkspaces, useSessionStatus, useMenuFacts, useHostInfo, usePanelInfo, groups, actions, notify, onFallback, t }) {
       const mode = useMode(state => state)
+      const orderMode = useOrder(state => state)
       const contextMenu = useContextMenu()
       const menuFacts = useMenuFacts(state => state)
       const home = useHostInfo(info => info.home)
@@ -1749,6 +2077,7 @@ window.__ModuleLoader__.load({
             useWorkspaces,
             useSessionStatus,
             panelActive,
+            orderMode,
             menuFacts,
             home,
             getTriggerProps: contextMenu?.getTriggerProps ?? (() => ({})),
@@ -1766,7 +2095,7 @@ window.__ModuleLoader__.load({
      * switch or reload re-derives them.
      */
     function TopicView(props) {
-      const { useSessions, useWorkspaces, useSessionStatus, panelActive, menuFacts, home, getTriggerProps, groups, actions, notify, t } = props
+      const { useSessions, useWorkspaces, useSessionStatus, panelActive, orderMode, menuFacts, home, getTriggerProps, groups, actions, notify, t } = props
       const list = useSessions(state => state)
       const workspacesState = useWorkspaces(state => state)
       const statusMap = useSessionStatus(state => state)
@@ -1791,6 +2120,12 @@ window.__ModuleLoader__.load({
        * TOPIC_SESSION_WATERMARK_BASE.
        */
       const [sessionWatermarks, setSessionWatermarks] = useState({})
+      /**
+       * Lists whose inactive Sessions are folded behind "Collapse". A key is
+       * the group id or `${workspaceId}:ungrouped`; unlike the overflow
+       * watermark this is only changed by the user.
+       */
+      const [foldedInactive, setFoldedInactive] = useState(() => new Set())
       /** Session row being dragged, and the drop target group row currently under it. */
       const [draggingSessionId, setDraggingSessionId] = useState(undefined)
       const [dropGroupId, setDropGroupId] = useState(undefined)
@@ -1837,6 +2172,17 @@ window.__ModuleLoader__.load({
           return next
         })
         if (willCollapse) clearWatermarksForKey(id)
+        if (willCollapse) {
+          setFoldedInactive((previous) => {
+            const next = new Set()
+            for (const key of previous) {
+              if (key === `${id}:ungrouped`
+                || groupsState.groups.some(group => group.id === key && group.workspaceId === id)) continue
+              next.add(key)
+            }
+            return next
+          })
+        }
       }
       /** Drop every stored watermark whose group belongs to this workspace. */
       const clearWatermarksForKey = (workspaceId) => {
@@ -1865,6 +2211,13 @@ window.__ModuleLoader__.load({
           const next = {}
           for (const [key, value] of Object.entries(previous)) {
             if (!ids.has(key)) next[key] = value
+          }
+          return next
+        })
+        setFoldedInactive((previous) => {
+          const next = new Set()
+          for (const key of previous) {
+            if (!ids.has(key)) next.add(key)
           }
           return next
         })
@@ -1978,6 +2331,27 @@ window.__ModuleLoader__.load({
         }
         return count
       }
+      const isActiveSession = (sessionId) => {
+        if (archivedSet.has(sessionId)) return false
+        const status = statusOf(sessionId)
+        const running = status?.running ?? byId[sessionId]?.running
+        return running === true
+          || runningChildCount(sessionId) > 0
+          || status?.pendingInteraction !== undefined
+          || status?.completionUnread === true
+      }
+      // Sessions that are working or awaiting the user's view: in "Activity
+      // first" order they lead every list, whatever their stored position is.
+      const activeSessionIds = useMemo(() => {
+        const ids = new Set()
+        for (const sessionId of new Set([
+          ...Object.keys(byId),
+          ...(typeof statusMap?.keys === 'function' ? statusMap.keys() : []),
+        ])) {
+          if (isActiveSession(sessionId)) ids.add(sessionId)
+        }
+        return ids
+      }, [statusMap, byId, list, archivedSet])
       const attentionIds = useMemo(() => {
         const ids = new Set()
         for (const sessionId of new Set([
@@ -1996,57 +2370,136 @@ window.__ModuleLoader__.load({
         if (currentId !== undefined) ids.add(currentId)
         return ids
       }, [statusMap, byId, list, currentId])
+      /** Newest-first with a stable tie-break, matching the shipped ordering. */
+      const byUpdatedAt = (sessionIds) => [...sessionIds].sort((left, right) => {
+        const a = byId[left]?.updatedAt ?? 0
+        const b = byId[right]?.updatedAt ?? 0
+        if (a !== b) return b - a
+        return left < right ? -1 : left > right ? 1 : 0
+      })
+      /**
+       * Apply the selected ordering to one group's Session list. "Activity
+       * first" moves working or waiting-for-view Sessions to the top and
+       * keeps every other row in its existing order; "updated" is pure
+       * recency, and "manual" keeps the list's stored order.
+       */
+      const orderTopicSessions = (sessionIds) => {
+        if (orderMode === 'manual') return sessionIds
+        if (orderMode === 'updated') return byUpdatedAt(sessionIds)
+        const active = []
+        const rest = []
+        for (const sessionId of sessionIds) {
+          if (activeSessionIds.has(sessionId)) active.push(sessionId)
+          else rest.push(sessionId)
+        }
+        return [...active, ...rest]
+      }
       /**
        * Render one group's Session list the way the shipped browser folds:
        * a watermark starts at five non-blank rows, rises to cover every
        * attention-bearing (and viewed) row, grows by ten on each Show more,
-       * and only offers "Show less" after the list has been expanded.
+       * and offers "Show less" whenever a visible row is not active.
+       * "Show less" folds every inactive row, not just the rows above the
+       * base watermark.
        */
       const foldSessions = (sessionIds, key) => {
-        const visibleIds = visibleTopicSessionIds(sessionIds)
+        const visibleIds = orderTopicSessions(visibleTopicSessionIds(sessionIds))
         const isBlank = (sessionId) => byId[sessionId]?.blank === true
         const required = requiredTopicWatermark(visibleIds, attentionIds, isBlank)
-        const stored = sessionWatermarks[key] ?? TOPIC_SESSION_WATERMARK_BASE
-        const watermark = Math.max(TOPIC_SESSION_WATERMARK_BASE, stored, required)
-        // Like the shipped browser, raising the watermark for an attention
-        // row is monotonic: it does not drop back when the run or reminder
-        // ends, so the rows stay in place until Show less or a fold resets it.
-        if (required > Math.max(TOPIC_SESSION_WATERMARK_BASE, stored)) {
-          setSessionWatermarks(previous => ({
-            ...previous,
-            [key]: Math.max(previous[key] ?? TOPIC_SESSION_WATERMARK_BASE, required),
-          }))
+        const baseline = Math.max(TOPIC_SESSION_WATERMARK_BASE, required)
+        const folded = foldedInactive.has(key)
+        // "Inactive" means neither working (running, or a running subagent)
+        // nor waiting to be viewed (pending confirmation or unread completion).
+        const foldsAway = (sessionId) => !activeSessionIds.has(sessionId)
+        let rows
+        let hidden
+        let watermark = baseline
+        if (folded) {
+          rows = []
+          hidden = []
+          for (const sessionId of visibleIds) {
+            if (isBlank(sessionId) || !foldsAway(sessionId)) rows.push(sessionId)
+            else hidden.push(sessionId)
+          }
+        } else {
+          const stored = sessionWatermarks[key] ?? TOPIC_SESSION_WATERMARK_BASE
+          watermark = Math.max(TOPIC_SESSION_WATERMARK_BASE, stored, required)
+          // Like the shipped browser, raising the watermark for an attention
+          // row is monotonic: it does not drop back when the run or reminder
+          // ends, so the rows stay in place until Show less or a fold resets it.
+          if (required > Math.max(TOPIC_SESSION_WATERMARK_BASE, stored)) {
+            setSessionWatermarks(previous => ({
+              ...previous,
+              [key]: Math.max(previous[key] ?? TOPIC_SESSION_WATERMARK_BASE, required),
+            }))
+          }
+          const split = topicWatermarkRows(visibleIds, watermark, isBlank)
+          rows = split.rows
+          hidden = split.hidden
         }
-        const { rows, hidden } = topicWatermarkRows(visibleIds, watermark, isBlank)
         const visibleSessions = rows.flatMap(sessionId => (byId[sessionId] === undefined ? [] : [renderSession(sessionId)]))
-        const baseline = topicWatermarkRows(visibleIds, Math.max(TOPIC_SESSION_WATERMARK_BASE, required), isBlank)
-        if (baseline.hidden.length === 0) return visibleSessions
-        // Like the shipped browser: the row exists whenever the default height
-        // would hide something, and says "Show less" once nothing is hidden.
-        const allShown = hidden.length === 0
-        const button = h('button', {
-          key: 'overflow',
-          type: 'button',
-          className: 'wsm-topicOverflowButton',
-          'aria-expanded': allShown,
-          onClick: () => {
-            if (allShown) {
-              setSessionWatermarks((previous) => {
-                const next = { ...previous }
-                delete next[key]
-                return next
-              })
-              return
-            }
+        const showsInactive = rows.some(sessionId => !isBlank(sessionId) && foldsAway(sessionId))
+        if (!showsInactive && hidden.length === 0) return visibleSessions
+        // "Show less" is offered whenever an inactive Session is visible: it
+        // folds every inactive row, not just the rows above the base watermark.
+        // "Show N more sessions" unfolds either the normal overflow or, after
+        // "Show less", the inactive rows again; both sit side by side.
+        const expanded = !folded && watermark > baseline
+        const collapse = () => {
+          setSessionWatermarks((previous) => {
+            const next = { ...previous }
+            delete next[key]
+            return next
+          })
+          setFoldedInactive((previous) => {
+            if (previous.has(key)) return previous
+            const next = new Set(previous)
+            next.add(key)
+            return next
+          })
+        }
+        const expand = () => {
+          if (folded) {
+            setFoldedInactive((previous) => {
+              const next = new Set(previous)
+              next.delete(key)
+              return next
+            })
             setSessionWatermarks(previous => ({
               ...previous,
               [key]: (hidden.length <= TOPIC_SESSION_WATERMARK_BASE
                 ? Number.POSITIVE_INFINITY
-                : watermark + TOPIC_SESSION_WATERMARK_STEP),
+                : baseline + TOPIC_SESSION_WATERMARK_STEP),
             }))
-          },
-        }, allShown ? t('topic.sessions.collapse') : t('topic.sessions.expand', { n: hidden.length }))
-        return [...visibleSessions, button]
+            return
+          }
+          setSessionWatermarks(previous => ({
+            ...previous,
+            [key]: (hidden.length <= TOPIC_SESSION_WATERMARK_BASE
+              ? Number.POSITIVE_INFINITY
+              : watermark + TOPIC_SESSION_WATERMARK_STEP),
+          }))
+        }
+        const buttons = []
+        if (showsInactive) {
+          buttons.push(h('button', {
+            key: 'collapse',
+            type: 'button',
+            className: 'wsm-topicOverflowButton',
+            'aria-expanded': 'true',
+            onClick: collapse,
+          }, t('topic.sessions.collapse')))
+        }
+        if (hidden.length > 0) {
+          buttons.push(h('button', {
+            key: 'expand',
+            type: 'button',
+            className: 'wsm-topicOverflowButton',
+            'aria-expanded': expanded ? 'true' : 'false',
+            onClick: expand,
+          }, t('topic.sessions.expand', { n: hidden.length })))
+        }
+        return [...visibleSessions, h('div', { key: 'overflow', className: 'wsm-topicOverflowActions' }, buttons)]
       }
       const renderSession = (sessionId) => {
         const summary = byId[sessionId]
@@ -2192,7 +2645,7 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      name: '@local/dsh-workspace-magic',
+      name: 'dsh-workspace-magic',
       inject: ['slots', 'locale', 'contextMenus', 'sessions', 'workspaces', 'uiWorkspace', 'shortcuts', 'remoteAccess'],
       apply(ctx) {
         ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'workspace-magic: dictionaries')
@@ -2439,13 +2892,15 @@ window.__ModuleLoader__.load({
               const shellName = String(state.info?.shell?.name ?? state.info?.shell?.path ?? '')
               const powershell = /pwsh|powershell/i.test(shellName)
               const command = execution.command.replace(/\r?\n/g, '\r')
+              const exact = execution.cwd.replace(/'/g, "'\\''")
+              const exactPowerShell = execution.cwd.replace(/'/g, "''")
               let line
               if (windows && powershell) {
-                line = `Set-Location -LiteralPath '${execution.cwd.replace(/'/g, "''")}'; ${command}`
+                line = `Set-Location -LiteralPath '${exactPowerShell}'; ${command}`
               } else if (windows) {
                 line = `cd /d "${execution.cwd}" && ${command}`
               } else {
-                line = `cd '${execution.cwd.replace(/'/g, "'\\''")}' && ${command}`
+                line = `cd '${exact}' && ${command}`
               }
               view.write(`${line}\r`)
               sent = true
@@ -2473,9 +2928,11 @@ window.__ModuleLoader__.load({
             while (pendingRuns.has(run.id)) {
               await new Promise(resolve => setTimeout(resolve, 700))
               let latest
+              let snapshot
               try {
                 const value = await call('executionRun', { runId: run.id })
                 latest = value.run
+                snapshot = value
                 failures = 0
               } catch (error) {
                 const code = error instanceof Error ? error.code : undefined
@@ -2494,6 +2951,7 @@ window.__ModuleLoader__.load({
               }
               if (latest === undefined || latest.status === 'running') continue
               pendingRuns.delete(run.id)
+              if (snapshot !== undefined) groups.publish(snapshot)
               if (latest.status === 'completed') {
                 notify(t('exec.done.ok', { name: execution.name }))
               } else if (latest.exitCode !== null && latest.exitCode !== undefined) {
@@ -2529,12 +2987,27 @@ window.__ModuleLoader__.load({
           startSessionInGroup,
           runExecution,
           /**
-           * New Session in one Workspace through the shipped service, so the
-           * topic view's create behaves exactly like the shipped workspace
-           * row's button (blank reuse, draft handling, no reload).
+           * New Session at the Workspace's outer level. Create a fresh Session
+           * instead of going through the shipped `uiWorkspace.startSession`:
+           * that service reuses the first blank Session of the Workspace, and a
+           * blank draft created from a group is still a member of that group
+           * (with its hidden prompt snapshot). Reusing it would silently make
+           * the Workspace button open a group Session, so this action always
+           * mints an ungrouped draft.
            */
-          createSessionInWorkspace: (workspaceId) => {
-            ctx.get('uiWorkspace')?.startSession(workspaceId, { clearPreviousDraft: false })
+          createSessionInWorkspace: async (workspaceId) => {
+            const uiWorkspace = ctx.get('uiWorkspace')
+            const sessions = ctx.get('sessions')
+            if (uiWorkspace === undefined || sessions === undefined) {
+              notify(t('error.create'))
+              return
+            }
+            try {
+              const sessionId = await sessions.create({ workspaceId })
+              uiWorkspace.openSession(sessionId)
+            } catch (error) {
+              notify(`${t('error.create')} — ${error instanceof Error ? error.message : String(error)}`)
+            }
           },
           createGroup: (workspaceId, name, prompt, sessionId, parentId) => attempt(t('error.save'), async () => {
             const value = await call('createGroup', { workspaceId, name, prompt, parentId })
@@ -2646,6 +3119,31 @@ window.__ModuleLoader__.load({
           }
         }
         /**
+         * Session ordering inside the topic view. "active" puts sessions that
+         * are working or awaiting the user's view above all others; anything
+         * else keeps the list's stored order. The shipped browser's own
+         * `manual`/`updated` choices stay selectable in the same menu and
+         * apply their usual ordering to the topic view too.
+         */
+        const readOrderMode = () => {
+          try {
+            const stored = localStorage.getItem(ORDER_MODE_KEY)
+            return stored === 'manual' || stored === 'updated' ? stored : 'active'
+          } catch {
+            // Storage can be unavailable (private mode); keep the default order.
+            return 'active'
+          }
+        }
+        const orderStore = createStore(readOrderMode())
+        const setOrderMode = (order) => {
+          orderStore.set(order)
+          try {
+            localStorage.setItem(ORDER_MODE_KEY, order)
+          } catch {
+            // Storage can be unavailable; the order still applies for this page load.
+          }
+        }
+        /**
          * The shipped browser owns its own grouping store; switching only the
          * plugin mode would reveal whatever grouping it had before. Its
          * registration handle carries the very instance the browser reads
@@ -2692,9 +3190,8 @@ window.__ModuleLoader__.load({
           const list = ctx.get('sessions')?.list
           // The mode store is what makes the group-creation rows appear and
           // disappear as the grouping mode switches, even mid-menu.
-          return list === undefined
-            ? [groups.store, ctx.locale, modeStore]
-            : [groups.store, ctx.locale, list, modeStore]
+          const sources = [groups.store, ctx.locale, modeStore]
+          return list === undefined ? sources : [...sources, list]
         }
 
         // Creating a group belongs to the topic-grouping view: only there does
@@ -3011,10 +3508,12 @@ window.__ModuleLoader__.load({
               ? previous.__workspaceMagicBase
               : previous
             const groupIds = ['workspace', 'workspace-tree', 'flat']
+            const orderIds = ['manual', 'updated']
             const PatchedMenu = (props) => {
               // Subscribe so the selected grouping row follows mode switches
               // that happen outside this menu (the list's own view).
               const mode = useSyncExternalStore(modeStore.subscribe, modeStore.getSnapshot)
+              const orderMode = useSyncExternalStore(orderStore.subscribe, orderStore.getSnapshot)
               const items = Array.isArray(props.items) ? props.items : []
               const isViewOptions = items.some(entry => entry.id === 'group-by')
                 && items.some(entry => entry.id === 'workspace-tree')
@@ -3029,23 +3528,47 @@ window.__ModuleLoader__.load({
               }
               const flatIndex = items.findIndex(entry => entry.id === 'flat')
               const nextItems = [...items.slice(0, flatIndex + 1), topic, ...items.slice(flatIndex + 1)]
+              const updatedIndex = nextItems.findIndex(entry => entry.id === 'updated')
+              // Offer "activity first" beside the shipped order rows while
+              // the plugin's own view is the one doing the ordering; shipped
+              // grouping modes keep their list and menu exactly as shipped.
+              if (updatedIndex >= 0 && mode === 'topic') {
+                nextItems.splice(updatedIndex + 1, 0, {
+                  id: 'active',
+                  label: t('order.active'),
+                  icon: h(IconPinOutlineRegular, {}),
+                })
+              }
               const select = (id) => {
                 if (id === 'topic') {
                   setMode('topic')
                   props.onClose?.()
                   return
                 }
+                if (id === 'active') {
+                  setOrderMode('active')
+                  props.onClose?.()
+                  return
+                }
                 // Order, archive-filter and other view-options rows leave
                 // topic mode alone; only a shipped grouping choice exits it.
                 if (groupIds.includes(id)) setMode('workspace')
+                if (orderIds.includes(id)) setOrderMode(id)
                 props.onSelect?.(id)
               }
               // While this plugin's mode is active, mark its row instead of
               // the shipped grouping row underneath (the native groupBy is
-              // still whatever it was before topic mode was entered).
-              const selectedIds = mode === 'topic' && Array.isArray(props.selectedIds)
-                ? props.selectedIds.map(id => groupIds.includes(id) ? 'topic' : id)
-                : props.selectedIds
+              // still whatever it was before topic mode was entered). The
+              // order section marks this plugin's "activity first" row while
+              // that ordering is on, and the shipped order rows otherwise.
+              let selectedIds = Array.isArray(props.selectedIds) ? [...props.selectedIds] : props.selectedIds
+              if (Array.isArray(selectedIds)) {
+                selectedIds = selectedIds
+                  .filter(id => !(mode === 'topic' && orderIds.includes(id) && orderMode === 'active'))
+                  .filter(id => id !== 'active')
+                  .map(id => (mode === 'topic' && groupIds.includes(id) ? 'topic' : id))
+                if (mode === 'topic' && orderMode === 'active') selectedIds.push('active')
+              }
               return h(original, {
                 ...props,
                 items: nextItems,
@@ -3086,20 +3609,22 @@ window.__ModuleLoader__.load({
               hooks: { request: dialogStore, groups: groups.store },
               actions,
               browse: {
-                ...(typeof ctx.get('uiWorkspace')?.pickDirectory === 'function'
-                  ? { pickDirectory: () => ctx.get('uiWorkspace').pickDirectory() }
-                  : {}),
-                listDirectory: async (path) => {
-                  const uiWorkspace = ctx.get('uiWorkspace')
-                  if (typeof uiWorkspace?.listDirectory === 'function') {
-                    const listing = await uiWorkspace.listDirectory(path)
-                    return { path: listing.path, crumbs: listing.crumbs ?? [], entries: listing.entries ?? [] }
+                listEntries: async (path) => {
+                  const value = await call('listEntries', { path })
+                  return {
+                    path: value.path,
+                    home: value.home,
+                    crumbs: value.crumbs ?? [],
+                    entries: value.entries ?? [],
                   }
-                  const remote = ctx.get('remote')
-                  const result = await remote?.directoryPicker?.list?.(path)
-                  if (result?.ok !== true) throw new Error(result?.error?.message ?? 'directory picker failed')
-                  const listing = result.value
-                  return { path: listing.path, crumbs: listing.crumbs ?? [], entries: listing.entries ?? [] }
+                },
+                directoryList: async (path) => {
+                  const value = await call('directoryList', { path })
+                  return value.listing
+                },
+                directoryCreate: async (path, name) => {
+                  const value = await call('directoryCreate', { path, name })
+                  return value.path
                 },
               },
             }),
@@ -3118,6 +3643,7 @@ window.__ModuleLoader__.load({
             inject: () => ({
               hooks: {
                 mode: modeStore,
+                order: orderStore,
                 menuFacts: menuFactsSource,
                 hostInfo: hostInfoSource,
               },
