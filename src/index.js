@@ -21,7 +21,7 @@ import { readFileSync } from 'node:fs'
 import { mkdir, readdir, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
-import { GroupStore } from './store.js'
+import { WorkspaceStore } from './store.js'
 
 /** Absolute route the browser half calls. */
 const ROUTE_PATH = '/api/workspace-magic'
@@ -30,6 +30,8 @@ const ROUTE_PATH = '/api/workspace-magic'
 const MAX_NAME_LENGTH = 80
 /** Longest accepted starter prompt, in UTF-16 code units. */
 const MAX_PROMPT_LENGTH = 20_000
+/** Longest accepted group working directory, in UTF-16 code units. */
+const MAX_DIRECTORY_LENGTH = 4_096
 /** Most Sessions one group may list. */
 const MAX_GROUP_SESSIONS = 500
 /** Deepest accepted nesting: a top-level group sits at level 1. */
@@ -49,6 +51,9 @@ function dshHome() {
   if (typeof configured === 'string' && configured !== '') return configured
   return join(process.env.HOME ?? process.env.USERPROFILE ?? '.', '.dsh')
 }
+
+/** Project document directory inside a Workspace, as shown to the user. */
+const PROJECT_STORE_RELATIVE = '.dsh/dsh-workspace-magic/'
 
 /** Result of the one probe behind {@linkcode dshRuntimeVersion}. */
 let runtimeVersionProbe
@@ -189,7 +194,37 @@ function assertNameFree(document, workspaceId, name, exceptId, parentId) {
  */
 const OPERATIONS = {
   state() {
-    return { read: true }
+    return {
+      run: async (_document, context) => {
+        // Registered Workspaces are re-read on every request: a Workspace
+        // added while the app runs is inspected here, and one whose
+        // directory carries a project document becomes project-backed.
+        await context.inspectWorkspaces()
+        return { persistence: context.persistence(), projectDirectory: PROJECT_STORE_RELATIVE }
+      },
+    }
+  },
+
+  /**
+   * Turn project persistence on or off for one Workspace. On moves its
+   * records into the project directory; off writes them back to this machine
+   * and deletes the project copy.
+   */
+  setPersistence(payload) {
+    const workspaceId = requireText(payload.workspaceId, 'workspaceId', 200)
+    if (typeof payload.enabled !== 'boolean') {
+      throw new OpError('invalid-argument', 'enabled must be a boolean')
+    }
+    const path = typeof payload.path === 'string' ? payload.path.trim() : ''
+    if (path === '') throw new OpError('invalid-argument', 'path must be the Workspace directory')
+    return {
+      run: async (_document, context) => {
+        await context.setPersistence(workspaceId, path, payload.enabled)
+        // Report what the store decided, not what was asked: a Workspace
+        // whose project document could not be written stays as it was.
+        return { persistence: context.persistence(), projectDirectory: PROJECT_STORE_RELATIVE }
+      },
+    }
   },
 
   createGroup(payload) {
@@ -198,6 +233,7 @@ const OPERATIONS = {
       ? 'New group'
       : requireText(payload.name, 'name', MAX_NAME_LENGTH)
     const prompt = optionalText(payload.prompt, 'prompt', MAX_PROMPT_LENGTH)
+    const directory = optionalText(payload.directory, 'directory', MAX_DIRECTORY_LENGTH).trim()
     return {
       write: (document) => {
         // Nesting is optional: an absent or empty parentId places the group at
@@ -217,6 +253,7 @@ const OPERATIONS = {
           parentId,
           name: requested,
           prompt,
+          directory,
           sessionIds: [],
           createdAt: Date.now(),
           expanded: true,
@@ -233,54 +270,115 @@ const OPERATIONS = {
   editGroup(payload) {
     const name = requireText(payload.name, 'name', MAX_NAME_LENGTH)
     const prompt = optionalText(payload.prompt, 'prompt', MAX_PROMPT_LENGTH)
+    // Older callers that predate the directory field leave it untouched.
+    const directory = payload.directory === undefined
+      ? undefined
+      : optionalText(payload.directory, 'directory', MAX_DIRECTORY_LENGTH).trim()
     return {
       write: (document) => {
         const group = findGroup(document, payload.id)
         assertNameFree(document, group.workspaceId, name, group.id, group.parentId)
         return {
           ...document,
-          groups: document.groups.map(entry => (entry.id === group.id ? { ...entry, name, prompt } : entry)),
+          groups: document.groups.map(entry => (entry.id === group.id
+            ? {
+              ...entry,
+              name,
+              prompt,
+              ...(directory === undefined ? {} : { directory }),
+            }
+            : entry)),
         }
       },
     }
   },
 
   /**
-   * Re-parent one group. An absent, null, or empty parentId moves it to the
-   * top level; the move is refused when it would cross Workspaces, form a
+   * Move one group under a parent and/or relative to a sibling. An absent,
+   * null, or empty parentId moves it to the top level; `beforeId` or `afterId`
+   * (never both) places it immediately next to that sibling, which must sit
+   * under the same parent. Without an anchor the group lands after its new
+   * sibling set. The move is refused when it would cross Workspaces, form a
    * cycle, exceed the depth cap, or collide with a sibling's name.
    */
   moveGroup(payload) {
+    const beforeId = typeof payload.beforeId === 'string' && payload.beforeId !== ''
+      ? payload.beforeId
+      : undefined
+    const afterId = typeof payload.afterId === 'string' && payload.afterId !== ''
+      ? payload.afterId
+      : undefined
+    if (beforeId !== undefined && afterId !== undefined) {
+      throw new OpError('invalid-argument', 'beforeId and afterId cannot both be set')
+    }
+    if ((payload.beforeId !== undefined && payload.beforeId !== null && typeof payload.beforeId !== 'string')
+      || (payload.afterId !== undefined && payload.afterId !== null && typeof payload.afterId !== 'string')) {
+      throw new OpError('invalid-argument', 'beforeId and afterId must be strings')
+    }
     return {
       write: (document) => {
         const group = findGroup(document, payload.id)
-        if (payload.parentId === undefined || payload.parentId === null || payload.parentId === '') {
-          assertNameFree(document, group.workspaceId, group.name, group.id, undefined)
-          return {
-            ...document,
-            groups: document.groups.map(entry => (entry.id === group.id ? { ...entry, parentId: undefined } : entry)),
+        const topLevel = payload.parentId === undefined || payload.parentId === null || payload.parentId === ''
+        let parent
+        if (!topLevel) {
+          parent = findGroup(document, payload.parentId)
+          // The moved subtree keeps its height, so the cap counts all of it,
+          // not just the group's own new level.
+          assertParentUsable(document, group.workspaceId, parent, subtreeHeight(document, group))
+          // Walking up from the new parent must never reach the group itself;
+          // otherwise the subtree would become its own ancestor and vanish from
+          // every tree render.
+          const seen = new Set([group.id])
+          let cursor = parent
+          while (cursor !== undefined) {
+            if (seen.has(cursor.id)) {
+              throw new OpError('invalid-parent', 'a group cannot move under itself or one of its descendants')
+            }
+            seen.add(cursor.id)
+            cursor = document.groups.find(entry => entry.id === cursor.parentId)
           }
         }
-        const parent = findGroup(document, payload.parentId)
-        // The moved subtree keeps its height, so the cap counts all of it,
-        // not just the group's own new level.
-        assertParentUsable(document, group.workspaceId, parent, subtreeHeight(document, group))
-        // Walking up from the new parent must never reach the group itself;
-        // otherwise the subtree would become its own ancestor and vanish from
-        // every tree render.
-        const seen = new Set([group.id])
-        let cursor = parent
-        while (cursor !== undefined) {
-          if (seen.has(cursor.id)) {
-            throw new OpError('invalid-parent', 'a group cannot move under itself or one of its descendants')
+        const parentId = parent?.id
+        assertNameFree(document, group.workspaceId, group.name, group.id, parentId)
+
+        const anchorId = beforeId ?? afterId
+        let anchor
+        if (anchorId !== undefined) {
+          if (anchorId === group.id) {
+            throw new OpError('invalid-argument', 'a group cannot be placed relative to itself')
           }
-          seen.add(cursor.id)
-          cursor = document.groups.find(entry => entry.id === cursor.parentId)
+          anchor = findGroup(document, anchorId)
+          if (anchor.workspaceId !== group.workspaceId) {
+            throw new OpError('invalid-parent', 'the anchor group must belong to the same workspace')
+          }
+          if ((anchor.parentId ?? undefined) !== parentId) {
+            throw new OpError('invalid-parent', 'the anchor group must be a sibling under the target parent')
+          }
         }
-        assertNameFree(document, group.workspaceId, group.name, group.id, parent.id)
+
+        // Drop the moved record first, then re-insert it at the resolved
+        // position. Document order is the sibling order every tree render
+        // follows, so the array order is the persisted ordering.
+        const rest = document.groups.filter(entry => entry.id !== group.id)
+        const moved = { ...group, parentId }
+        let at
+        if (anchor !== undefined) {
+          const anchorIndex = rest.findIndex(entry => entry.id === anchor.id)
+          at = beforeId !== undefined ? anchorIndex : anchorIndex + 1
+        } else {
+          // No anchor: land after the parent's existing children (the same
+          // place a newly created group takes at the end of its sibling set).
+          let last = -1
+          for (let index = 0; index < rest.length; index += 1) {
+            const entry = rest[index]
+            if (entry.workspaceId === group.workspaceId
+              && (entry.parentId ?? undefined) === parentId) last = index
+          }
+          at = last === -1 ? rest.length : last + 1
+        }
         return {
           ...document,
-          groups: document.groups.map(entry => (entry.id === group.id ? { ...entry, parentId: parent.id } : entry)),
+          groups: [...rest.slice(0, at), moved, ...rest.slice(at)],
         }
       },
     }
@@ -592,7 +690,7 @@ function json(value, status = 200) {
 
 /**
  * Serve one JSON operation request.
- * @param {GroupStore} store - durable group document.
+ * @param {WorkspaceStore} store - durable group document.
  * @param {Request} request - POSTed JSON body naming one operation.
  * @returns {Promise<Response>} the JSON answer.
  */
@@ -615,27 +713,36 @@ async function serve(store, request, context = runContext) {
     const prepared = operation(body)
     if (prepared.run !== undefined) {
       const document = await store.read()
+      // The `state` operation inspects Workspaces, which can change the
+      // document; publish what the run left behind, not the earlier read.
       const value = await prepared.run(document, context)
-      return json({ ok: true, value: { ...stateValue(document), ...value } })
+      return json({ ok: true, value: { ...stateValue(await store.read(), context), ...value } })
     }
     if (prepared.read === true) {
       const document = await store.read()
-      return json({ ok: true, value: stateValue(document) })
+      return json({ ok: true, value: stateValue(document, context) })
     }
     await store.write(document => prepared.write(document))
     const document = await store.read()
-    return json({ ok: true, value: stateValue(document) })
+    return json({ ok: true, value: stateValue(document, context) })
   } catch (error) {
     if (error instanceof OpError) return json({ ok: false, code: error.code, message: error.message }, 400)
     throw error
   }
 }
 
-/** Shared state payload every successful response carries. */
-function stateValue(document) {
+/**
+ * Shared state payload every successful response carries. The persistence
+ * table rides on every operation, not only `state`: the browser republishes
+ * whichever document a mutation returns, so a missing table would reset the
+ * Workspace menu's checkbox to unchecked until the next full read.
+ */
+function stateValue(document, context) {
   return {
     groups: document.groups,
     executions: document.executions ?? [],
+    persistence: context.persistence(),
+    projectDirectory: PROJECT_STORE_RELATIVE,
     platform: process.platform,
     dshVersion: dshRuntimeVersion(),
   }
@@ -739,9 +846,32 @@ const runContext = {
  * @param {object} ctx - Host plugin context.
  */
 export function apply(ctx) {
-  const store = new GroupStore(join(dshHome(), 'workspace-magic', 'groups.json'))
+  const store = new WorkspaceStore(join(dshHome(), 'workspace-magic', 'groups.json'))
   const hostContext = {
     ...runContext,
+    /** Adopt every registered Workspace whose directory carries a project document. */
+    inspectWorkspaces: async () => {
+      const registry = ctx.get('workspaceRegistry')
+      let workspaces
+      try {
+        workspaces = registry?.list?.() ?? []
+      } catch {
+        // The registry is still bootstrapping; the next request retries.
+        workspaces = []
+      }
+      for (const workspace of workspaces) {
+        if (typeof workspace?.id !== 'string' || typeof workspace?.path !== 'string') continue
+        try {
+          await store.inspectWorkspace(workspace.id, workspace.path)
+        } catch (error) {
+          // One unreadable project document must not hide every other
+          // Workspace's groups; say so and keep the local copy in charge.
+          ctx.logger.warn(`workspace-magic: reading the project document of ${workspace.path} failed`, error)
+        }
+      }
+    },
+    persistence: () => store.projectWorkspaces(),
+    setPersistence: (workspaceId, path, enabled) => store.setPersistence(workspaceId, path, enabled),
     listDirectoryLevel: async (path) => {
       const picker = ctx.get('directoryPicker')
       let capability

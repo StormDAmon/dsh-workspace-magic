@@ -21,6 +21,15 @@
  *   shared ellipsis menu button plus right-click on the shipped Workspace
  *   menu target, and the shipped hover card (name, path, creation time,
  *   copy).
+ * - **Execution marker**: a Workspace or group row that owns executions
+ *   carries the shared play glyph in its hover strip, between the ellipsis
+ *   and New Session (strip order …, ▶, +); it is revealed on hover (always
+ *   shown on touch devices) like the rest of the strip, and a single click
+ *   opens exactly that row's executions submenu
+ *   ("Manage executions" and "Run ▸ name", each named run listed as a plain
+ *   label with no per-row icon) through the dedicated
+ *   `workspace-magic.executions` menu target — never the row's other
+ *   right-click actions, which stay on the right-click menu.
  * - **View options menu**: the shipped grouping rows cannot gain a fourth
  *   mode, so the shared `Menu` primitive is wrapped while active and the
  *   group-by section gains "Magic groups". The shipped section header, search
@@ -102,6 +111,14 @@ window.__ModuleLoader__.load({
     const ORDER_MODE_KEY = 'workspaceMagic.orderBy'
     /** Drag data type for a Session row dragged between groups inside the topic view. */
     const SESSION_GROUP_DRAG_TYPE = 'application/x-dsh-workspace-magic-session'
+    /** Drag data type for a group row dragged to reorder or re-nest inside the topic view. */
+    const GROUP_DRAG_TYPE = 'application/x-dsh-workspace-magic-group'
+    /**
+     * Action id of the Workspace menu's project-persistence row. The wrapped
+     * Menu matches on it to draw the row's checked state, so it must stay
+     * in step with the row registered under `workspace-magic.groups`.
+     */
+    const PERSIST_ROW_ID = 'persist-project'
     /** How many times a 404 is retried before it means "no group endpoint". */
     const ROUTE_RETRIES = 4
     /** Backoff between those retries, in milliseconds. */
@@ -109,7 +126,7 @@ window.__ModuleLoader__.load({
     /** Session rows visible per group before any row raises its watermark. */
     const TOPIC_SESSION_WATERMARK_BASE = 5
     /** Extra Session rows each "Show more" reveals. */
-    const TOPIC_SESSION_WATERMARK_STEP = 10
+    const TOPIC_SESSION_WATERMARK_STEP = 5
     /**
      * Inactive Session rows a folded list still shows. Folding hides every
      * inactive row only while active rows remain; a list with no active
@@ -196,9 +213,14 @@ window.__ModuleLoader__.load({
       'create.prompt': '分组提示词',
       'create.prompt.placeholder': '例如：请聚焦在XX模块开展工作。',
       'create.prompt.saveHint': '留空表示这个分组新建会话时不带前置提示词。提示词不会显示在输入框里，只随会话发给模型。',
+      'directory.label': '分组目录',
+      'directory.placeholder': '输入目录路径，或点击右侧「浏览」选择',
+      'directory.browse': '浏览',
+      'directory.hint': '可留空。设置后，在这个分组新建会话时会自动加上固定前置提示词「请在 目录 路径下开展工作」；上级分组也设置了目录时只取最近的一个。',
+      'directory.browse.title': '选择分组目录',
       'prompt.view': '前置提示词',
       'prompt.view.tooltip': '查看本会话已生效的分组提示词（只读）',
-      'prompt.viewHint': '以下是当前分组及其上级分组的前置提示词，按外层分组到当前分组的顺序排列。',
+      'prompt.viewHint': '以下是当前分组及其上级分组的前置提示词，按外层分组到当前分组的顺序排列；分组目录只显示最近一个设置过的分组。',
       'prompt.groupLabel': '分组「{name}」',
       'cancel': '取消',
       'create': '新增',
@@ -244,6 +266,9 @@ window.__ModuleLoader__.load({
       'topic.sessionMenuAria': '会话「{name}」的操作',
       'topic.copy': '复制',
       'topic.copied': '已复制',
+      'topic.executions': '执行',
+      'topic.executionsAria': '{name}的执行',
+      'topic.executionsWorkspace': '工作区「{name}」的执行',
       'topic.sessions.expand': '展开其余 {n} 个会话',
       'topic.sessions.collapse': '收起',
       'hover.created': '创建于 {time}',
@@ -254,6 +279,11 @@ window.__ModuleLoader__.load({
       'time.days': '{n}天',
       'time.months': '{n}个月',
       'time.years': '{n}年',
+      'persist.project': '分组功能工程持久化',
+      'persist.enabled': '已把分组和执行配置转移到工程目录 {directory}',
+      'persist.disabled': '已把分组和执行配置移回本机，工程目录里的配置已删除',
+      'persist.failed': '切换工程持久化失败',
+      'persist.retry': '；请重启 DSH 重试，如果仍然不行，请告知开发者修复 bug',
     }
 
     const en = {
@@ -329,9 +359,14 @@ window.__ModuleLoader__.load({
       'create.prompt': 'Group prompt',
       'create.prompt.placeholder': 'For example: focus your work on the XX module.',
       'create.prompt.saveHint': "Leave it empty to start this group's new sessions without a prompt. The prompt never appears in the composer; it is only sent to the model with the session.",
+      'directory.label': 'Group directory',
+      'directory.placeholder': 'Enter a directory path, or click Browse to choose one',
+      'directory.browse': 'Browse',
+      'directory.hint': 'Optional. When set, new sessions in this group get the fixed starter prompt "请在 <directory> 路径下开展工作"; when nested groups also set a directory, only the nearest one is used.',
+      'directory.browse.title': 'Choose group directory',
       'prompt.view': 'Starter prompts',
       'prompt.view.tooltip': 'View the group starter prompts in effect for this Session (read-only)',
-      'prompt.viewHint': 'These are the starter prompts of the current group and its ancestors, ordered from the outermost group to the current group.',
+      'prompt.viewHint': 'These are the starter prompts of the current group and its ancestors, ordered from the outermost group to the current group; for group directories only the nearest one is shown.',
       'prompt.groupLabel': 'Group "{name}"',
       'cancel': 'Cancel',
       'create': 'Create',
@@ -377,6 +412,9 @@ window.__ModuleLoader__.load({
       'topic.sessionMenuAria': 'Session actions for {name}',
       'topic.copy': 'Copy',
       'topic.copied': 'Copied',
+      'topic.executions': 'Executions',
+      'topic.executionsAria': 'Executions of {name}',
+      'topic.executionsWorkspace': 'Executions in workspace "{name}"',
       'topic.sessions.expand': 'Show {n} more sessions',
       'topic.sessions.collapse': 'Show less',
       'hover.created': 'Created {time}',
@@ -387,6 +425,11 @@ window.__ModuleLoader__.load({
       'time.days': '{n}d',
       'time.months': '{n}mo',
       'time.years': '{n}y',
+      'persist.project': 'Keep groups in this project',
+      'persist.enabled': 'Groups and executions now live in {directory}',
+      'persist.disabled': 'Groups and executions moved back to this machine and the project copy was deleted',
+      'persist.failed': 'Could not switch project persistence',
+      'persist.retry': '; restart DSH and try again; if it still fails, please report the bug to the developer',
     }
 
     /**
@@ -504,7 +547,11 @@ window.__ModuleLoader__.load({
 .wsm-topicArrowOpen{transform:rotate(90deg)}
 .wsm-topicWorkspaceRow .wsm-topicChevron{display:none}
 .wsm-topicWorkspaceRow[data-current='true'] .wsm-topicFolder{color:var(--dsw-alias-state-business-primary)}
-.wsm-topicRowActions{flex:none;display:none;align-items:center;gap:12px;margin-left:1px}
+/* Hover action strip: every button in it shares the shipped row-button
+   footprint (24px target on a -4px margin, see the strip rule below) and the
+   gap is 4px, so the ellipsis, New Session and the execution marker sit as a
+   tight, evenly spaced cluster. */
+.wsm-topicRowActions{flex:none;display:none;align-items:center;gap:4px;margin-left:1px}
 @media (hover:hover){
   .wsm-topicWorkspaceRow:hover .wsm-topicChevron{display:inline-flex}
   .wsm-topicWorkspaceRow:hover .wsm-topicFolder{display:none}
@@ -533,6 +580,10 @@ window.__ModuleLoader__.load({
 @media (hover:hover){.wsm-topicGroupRow:hover{background:var(--dsw-alias-interactive-bg-hover)}}
 .wsm-topicGroupRow.wsm-menuOpen{background:var(--dsw-alias-interactive-bg-hover)}
 .wsm-topicGroupRow[data-drop-active='true']{background:var(--dsw-alias-interactive-bg-hover);box-shadow:inset 0 0 0 1px var(--dsw-alias-state-business-primary)}
+.wsm-topicGroupRow[data-drop-position='before']{box-shadow:inset 0 2px 0 0 var(--dsw-alias-state-business-primary)}
+.wsm-topicGroupRow[data-drop-position='after']{box-shadow:inset 0 -2px 0 0 var(--dsw-alias-state-business-primary)}
+.wsm-topicGroupRow[data-drop-position='inside']{background:var(--dsw-alias-interactive-bg-hover);box-shadow:inset 0 0 0 1px var(--dsw-alias-state-business-primary)}
+.wsm-topicGroupRow[data-dragging='true']{opacity:.45}
 .wsm-topicGroupRow[data-current='true'] .wsm-topicGroupIcon{color:var(--dsw-alias-state-business-primary)}
 /* Group logo badge: while a FOLDED group has an active Session (running,
    waiting for the user, unread completion, recently updated, or viewed)
@@ -555,12 +606,30 @@ window.__ModuleLoader__.load({
 }
 .wsm-topicGroupName{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .wsm-topicSpacer{flex:none;width:14px}
-.wsm-topicGroupActions{flex:none;display:none;align-items:center;gap:2px}
+/* Same tight cluster as the Workspace row's strip. */
+.wsm-topicGroupActions{flex:none;display:none;align-items:center;gap:4px}
 @media (hover:hover){.wsm-topicGroupRow:hover .wsm-topicGroupActions{display:inline-flex}}
 @media (hover:hover){.wsm-topicGroupRow.wsm-menuOpen .wsm-topicGroupActions{display:inline-flex}}
 @media (hover:none){.wsm-topicGroupRow .wsm-topicGroupActions{display:inline-flex}}
 .wsm-topicIconBtn{border:none;border-radius:var(--dsw-radius-xs);background:transparent;color:var(--dsw-alias-label-tertiary);width:24px;height:24px;padding:0;display:inline-flex;align-items:center;justify-content:center;cursor:pointer}
 @media (hover:hover){.wsm-topicIconBtn:hover{color:var(--dsw-alias-label-primary);background:var(--dsw-alias-interactive-bg-hover)}}
+/* Inside the Workspace and group strips EVERY button takes the shipped
+   row-button geometry the ellipsis already has (24px hover target on a 16px
+   footprint), so New Session and the execution marker sit as close to their
+   neighbours as the ellipsis does. */
+.wsm-topicRowActions .wsm-topicIconBtn,.wsm-topicGroupActions .wsm-topicIconBtn{margin:-4px}
+/* Execution marker: a row that owns at least one execution carries the
+   shared play glyph in its hover action strip, between the ellipsis and
+   New Session (strip order …, ▶, +), so the button that starts a Session
+   always trails; it is a plain strip button with the shared footprint
+   above. The strip's own rules keep it hidden until the row is hovered,
+   pinned while its menu is open, and always shown on touch devices, so the
+   marker inherits that reveal for free. A single click opens the row's
+   executions submenu through the shared context menu, so the marker shares
+   the row's opener id and its open menu pins the row exactly like the
+   ellipsis does. */
+.wsm-topicExecMarker{color:var(--dsw-alias-label-tertiary)}
+.wsm-topicExecMarker[aria-expanded='true']{color:var(--dsw-alias-label-primary)}
 .wsm-topicSessionRow{position:relative;display:flex;align-items:center;gap:8px;height:32px;padding:0 6px 0 calc(6px + var(--dsh-workspace-indent, 0px));border-radius:var(--dsw-radius-sm);cursor:pointer;color:var(--dsw-alias-label-primary);user-select:none}
 /* A Session row that lives under a group sits one 12px step right of the
    group's own icon slot at every nesting level, so its status slot lands
@@ -623,6 +692,55 @@ window.__ModuleLoader__.load({
       }
     }
 
+    /**
+     * Executions a row's own menu lists. A Workspace row owns the
+     * executions attached to the Workspace itself (never those of its
+     * groups, which belong to their own rows); a group row owns the ones
+     * attached to that group alone (never those of nested subgroups). This
+     * is the exact scope the right-click menus already resolve, so the row
+     * marker, its click submenu and the right-click menu always agree on
+     * what "this row's executions" means.
+     * @param {{executions?: object[]}} state - the group document state.
+     * @param {string} workspaceId - Workspace owning the row.
+     * @param {string|undefined} groupId - the group row, or undefined for a Workspace row.
+     * @returns {object[]} the executions in document order.
+     */
+    function executionsOf(state, workspaceId, groupId) {
+      const executions = state?.executions ?? []
+      return executions.filter(entry => entry.workspaceId === workspaceId
+        && (groupId === undefined ? entry.groupId === undefined : entry.groupId === groupId))
+    }
+
+    /**
+     * Whether a row has at least one execution of its own, and so owes the
+     * hover-revealed execution marker.
+     * @param {{executions?: object[]}} state - the group document state.
+     * @param {string} workspaceId - Workspace owning the row.
+     * @param {string|undefined} groupId - the group row, or undefined for a Workspace row.
+     * @returns {boolean} whether the marker should render.
+     */
+    function hasExecutions(state, workspaceId, groupId) {
+     return executionsOf(state, workspaceId, groupId).length > 0
+   }
+
+    /**
+     * Child rows of the "Run ▸" submenu: one row per execution, named after
+     * it. The rows carry no icon on purpose — the parent "Run ▸" row already
+     * shows the play glyph, and repeating it on every child made a column of
+     * identical logos. With no icon on any child the shipped submenu panel
+     * drops its icon column altogether, so the names start flush left.
+     * @param {object[]} executions - the executions one menu lists.
+     * @param {object} actions - the plugin's shared actions (runExecution).
+     * @returns {object[]} the child menu actions.
+     */
+    function executionRunRows(executions, actions) {
+      return executions.map(execution => ({
+        id: `run-${encodeURIComponent(execution.id)}`,
+        label: execution.name,
+        run: () => { actions.runExecution(execution) },
+      }))
+    }
+
     /** POST one Host operation and return its value, or throw the Host's coded failure. */
     async function call(op, payload) {
       const carrier = globalThis.__DSH_TRANSPORT__?.fetch
@@ -661,9 +779,9 @@ window.__ModuleLoader__.load({
       return body.value
     }
 
-    /** The group document plus its one-shot load. Load failures surface once through `onError`. */
+    /** The group document plus its load. Load failures surface once through `onError`. */
     function createGroupsSource() {
-      const store = createStore({ status: 'loading', groups: [], executions: [], message: '' })
+      const store = createStore({ status: 'loading', groups: [], executions: [], persistence: {}, message: '' })
       let inFlight
       let onError
       let onReady
@@ -673,6 +791,9 @@ window.__ModuleLoader__.load({
           status: 'ready',
           groups: value.groups ?? [],
           executions: value.executions ?? [],
+          // Workspace id → project-persistence checkbox. Absent means off.
+          persistence: value.persistence ?? {},
+          projectDirectory: value.projectDirectory ?? '.dsh/dsh-workspace-magic/',
           platform: typeof value.platform === 'string' ? value.platform : undefined,
           message: '',
         })
@@ -691,6 +812,7 @@ window.__ModuleLoader__.load({
               status: 'error',
               groups: [],
               executions: [],
+              persistence: {},
               message: message ?? '',
               routeMissing: error?.code === 'route-missing',
             })
@@ -727,10 +849,164 @@ window.__ModuleLoader__.load({
         chain.unshift(cursor)
         cursor = cursor.parentId === undefined ? undefined : byId.get(cursor.parentId)
       }
+      let nearestDirectory
+      for (let index = chain.length - 1; index >= 0; index -= 1) {
+        const group = chain[index]
+        if (typeof group.directory === 'string' && group.directory.trim() !== '') {
+          nearestDirectory = group
+          break
+        }
+      }
+      // The fixed directory prompt leads the list, exactly as it leads the
+      // assembled prompt handed to the Host.
+      const directoryEntries = nearestDirectory === undefined
+        ? []
+        : [{
+          name: nearestDirectory.name,
+          text: `请在 ${nearestDirectory.directory.trim()} 路径下开展工作`,
+        }]
       const entries = chain.flatMap(group => (typeof group.prompt === 'string' && group.prompt.trim() !== ''
         ? [{ name: group.name, text: group.prompt }]
         : []))
-      return entries
+      return [...directoryEntries, ...entries]
+    }
+
+    /**
+     * The directory field shared by the create and edit group dialogs: a
+     * free-text input with a Browse button that opens the same directory
+     * browser the execution editor uses.
+     */
+    function GroupDirectoryField({ id, value, onChange, t, browse, renderFactorySlot }) {
+      const [browserOpen, setBrowserOpen] = useState(false)
+      const [listing, setListing] = useState(null)
+      const [loading, setLoading] = useState(false)
+      const [error, setError] = useState('')
+      const startRef = useRef(undefined)
+      const loadListing = async (path) => {
+        if (typeof browse?.directoryList !== 'function') {
+          setError(t('exec.error.browse'))
+          return
+        }
+        setLoading(true)
+        setError('')
+        try {
+          setListing(await browse.directoryList(path))
+        } catch (cause) {
+          setError(cause instanceof Error ? cause.message : String(cause))
+        } finally {
+          setLoading(false)
+        }
+      }
+      const parentCrumb = listing !== null && Array.isArray(listing.crumbs) && listing.crumbs.length > 1
+        ? listing.crumbs[listing.crumbs.length - 2]
+        : undefined
+      const listDirectoryForDialog = useCallback((path) => browse.directoryList(
+        path === undefined ? startRef.current : path,
+      ), [browse])
+      const createDirectoryForDialog = useCallback((path, name) => browse.directoryCreate(path, name), [browse])
+      const openDirectoryBrowser = () => {
+        if (typeof browse?.directoryList !== 'function') {
+          setError(t('exec.error.browse'))
+          return
+        }
+        const current = value.trim()
+        startRef.current = current === '' ? undefined : current
+        setError('')
+        setBrowserOpen(true)
+        setListing(null)
+        void loadListing(startRef.current)
+      }
+      const closeDirectoryBrowser = () => {
+        setBrowserOpen(false)
+        setError('')
+      }
+      const acceptDirectory = (path) => {
+        onChange(path)
+        setBrowserOpen(false)
+      }
+      const fallbackDirectoryBrowser = browserOpen
+        ? h(Modal, {
+          key: 'browser',
+          open: true,
+          title: t('directory.browse.title'),
+          closeLabel: t('close'),
+          onClose: closeDirectoryBrowser,
+          className: 'wsm-dialog',
+          contentClassName: 'wsm-dialogContent',
+          footer: [
+            h(Button, { key: 'cancel', variant: 'outline', onClick: closeDirectoryBrowser }, t('cancel')),
+            h(Button, {
+              key: 'pick',
+              variant: 'primary',
+              disabled: listing === null,
+              onClick: () => { if (listing !== null) acceptDirectory(listing.path) },
+            }, t('exec.browse.pick')),
+          ],
+        }, h('div', { className: 'wsm-form' }, [
+          h('div', { key: 'path', className: 'wsm-hint wsm-break' }, listing?.path ?? value),
+          error === ''
+            ? null
+            : h('div', { key: 'error', className: 'wsm-fieldError', role: 'alert' },
+              t('exec.browse.error', { message: error })),
+          loading
+            ? h('div', { key: 'loading', className: 'wsm-hint' }, t('exec.browse.loading'))
+            : h('div', { key: 'list', className: 'wsm-pickList wsm-dirList' }, [
+              parentCrumb === undefined
+                ? null
+                : h('button', {
+                  key: 'up',
+                  type: 'button',
+                  className: 'wsm-pickRow',
+                  onClick: () => { void loadListing(parentCrumb.path) },
+                }, t('exec.browse.up')),
+              ...((listing?.entries ?? []).map(entry => h('button', {
+                key: entry.path,
+                type: 'button',
+                className: 'wsm-pickRow',
+                title: entry.path,
+                onClick: () => { void loadListing(entry.path) },
+              }, h('span', { className: 'wsm-pickTitle' }, entry.name)))),
+              listing !== null && (listing.entries ?? []).length === 0
+                ? h('div', { key: 'empty', className: 'wsm-hint' }, t('exec.browse.empty'))
+                : null,
+            ]),
+        ]))
+        : null
+      const directoryBrowser = typeof renderFactorySlot === 'function'
+        ? renderFactorySlot('directory.browser.dialog', {
+          open: browserOpen,
+          busy: false,
+          listDirectory: listDirectoryForDialog,
+          createDirectory: createDirectoryForDialog,
+          onOpen: acceptDirectory,
+          onClose: closeDirectoryBrowser,
+        }, { fallback: fallbackDirectoryBrowser })
+        : fallbackDirectoryBrowser
+      return h('div', { className: 'wsm-field' }, [
+        h('label', { key: 'label', className: 'wsm-fieldLabel', htmlFor: id }, t('directory.label')),
+        h('div', { key: 'row', className: 'wsm-cwdRow' }, [
+          h('input', {
+            key: 'input',
+            id,
+            className: 'wsm-input',
+            type: 'text',
+            value,
+            spellCheck: false,
+            autoComplete: 'off',
+            placeholder: t('directory.placeholder'),
+            onChange: (event) => { onChange(event.target.value) },
+          }),
+          h(Button, {
+            key: 'browse',
+            variant: 'outline',
+            size: 'md',
+            className: 'wsm-cwdBrowse',
+            onClick: openDirectoryBrowser,
+          }, t('directory.browse')),
+        ]),
+        h('div', { key: 'hint', className: 'wsm-hint' }, t('directory.hint')),
+        directoryBrowser,
+      ])
     }
 
     /** Read-only list of every effective prompt, preserving its original text. */
@@ -791,6 +1067,7 @@ window.__ModuleLoader__.load({
       const groupsState = useGroups(state => state)
       const [name, setName] = useState('')
       const [prompt, setPrompt] = useState('')
+      const [directory, setDirectory] = useState('')
       const nonce = request?.nonce
 
       const targetGroup = request?.groupId === undefined
@@ -803,9 +1080,11 @@ window.__ModuleLoader__.load({
         if (request.kind === 'edit') {
           setName(targetGroup?.name ?? '')
           setPrompt(targetGroup?.prompt ?? '')
+          setDirectory(targetGroup?.directory ?? '')
         } else {
           setName(request.suggestion === undefined ? '' : request.suggestion.trim())
           setPrompt('')
+          setDirectory('')
         }
       }, [nonce])
 
@@ -892,7 +1171,7 @@ window.__ModuleLoader__.load({
           && entry.name.toLocaleLowerCase() === name.trim().toLocaleLowerCase())
         const submit = () => {
           if (blank || duplicate) return
-          void actions.editGroup(targetGroup.id, name.trim(), prompt)
+          void actions.editGroup(targetGroup.id, name.trim(), prompt, directory.trim())
         }
         return h(Modal, {
           open: true,
@@ -906,6 +1185,15 @@ window.__ModuleLoader__.load({
           h('div', { key: 'name', className: 'wsm-field' }, [
             ...nameField({ autoFocus: true, invalid: duplicate, onSubmit: submit, id: 'wsm-edit-name-field' }),
           ]),
+          h(GroupDirectoryField, {
+            key: 'directory',
+            id: 'wsm-edit-directory-field',
+            value: directory,
+            onChange: setDirectory,
+            t,
+            browse,
+            renderFactorySlot,
+          }),
           h('div', { key: 'prompt', className: 'wsm-field' }, [
             h('label', { key: 'label', className: 'wsm-fieldLabel', htmlFor: 'wsm-prompt-field' }, t('prompt.label')),
             h('textarea', {
@@ -932,7 +1220,7 @@ window.__ModuleLoader__.load({
         && entry.name.toLocaleLowerCase() === name.trim().toLocaleLowerCase())
       const submit = () => {
         if (blank || duplicate) return
-        void actions.createGroup(request.workspaceId, name.trim(), prompt, request.sessionId, parentId)
+        void actions.createGroup(request.workspaceId, name.trim(), prompt, request.sessionId, parentId, directory.trim())
       }
       return h(Modal, {
         open: true,
@@ -946,6 +1234,15 @@ window.__ModuleLoader__.load({
         h('div', { key: 'name', className: 'wsm-field' }, [
           ...nameField({ autoFocus: true, invalid: duplicate, onSubmit: submit, id: 'wsm-name-field' }),
         ]),
+        h(GroupDirectoryField, {
+          key: 'directory',
+          id: 'wsm-create-directory-field',
+          value: directory,
+          onChange: setDirectory,
+          t,
+          browse,
+          renderFactorySlot,
+        }),
         h('div', { key: 'prompt', className: 'wsm-field' }, [
           h('label', { key: 'label', className: 'wsm-fieldLabel', htmlFor: 'wsm-create-prompt' }, t('create.prompt')),
           h('textarea', {
@@ -1798,6 +2095,22 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * Where a group row drop lands, from the pointer's vertical offset inside
+     * the row: the top and bottom quarters reorder the group before or after
+     * the row, while the middle nests it inside the row's group.
+     * @param {number} offsetY - pointer offset from the row's top edge.
+     * @param {number} height - row height.
+     * @returns {'before'|'inside'|'after'} the drop spot.
+     */
+    function groupDropPosition(offsetY, height) {
+      if (!(height > 0)) return 'after'
+      const ratio = offsetY / height
+      if (ratio < 0.25) return 'before'
+      if (ratio > 0.75) return 'after'
+      return 'inside'
+    }
+
+    /**
      * Absolute creation time through the dictionary's date template, the same
      * message-clock pattern the shipped workspace hover card uses (a plain
      * toLocaleString would follow the browser language, not the app locale).
@@ -1929,22 +2242,33 @@ window.__ModuleLoader__.load({
     /**
      * One Workspace header row inside the topic view, built on the same
      * affordances as the shipped rows: the folder-to-triangle hover swap, a
-     * hover-revealed action strip (the shared ellipsis menu button and New
-     * Session), right-click on the shared workspace menu target, and the
-     * shipped hover card. Like the shipped tree's project row, a Workspace
-     * whose descendant (a nested child Workspace) holds the viewed Session
-     * keeps its active tint even while folded. The row's gesture and its
-     * menu button share one opener id, so both mark the same open menu.
+     * hover-revealed action strip (the shared ellipsis menu button, New
+     * Session, and — when the Workspace owns executions — a right-aligned
+     * execution marker whose single click opens the executions submenu),
+     * right-click on the shared workspace menu target, and the shipped
+     * hover card. Like the shipped tree's project row, a Workspace whose
+     * descendant (a nested child Workspace) holds the viewed Session keeps
+     * its active tint even while folded. The row's gesture and its menu
+     * button share one opener id, so both mark the same open menu; the
+     * execution marker has its own, and either open menu pins the row.
      */
     function TopicWorkspaceRow({
       workspace, collapsed, containsCurrent, containsCurrentDescendant, onToggle, onCreate,
       newShortcut, home, getTriggerProps, toggleMenu, useOpener, useWorkspaceAccess,
-      dropActive, onDragOverTarget, onDragLeave, onDropSession, t,
+      dropActive, onDragOverTarget, onDragLeave, onDropSession,
+      onDragOverGroup, onDropGroup,
+      executions, executionsMenuOpener, onRunExecutions, t,
     }) {
       const menuOpener = useId()
       const menuOpen = typeof useOpener === 'function'
         ? useOpener(opener => opener === menuOpener)
         : undefined
+      // The executions submenu is a separate popup with its own opener id,
+      // so the marker's expanded state and the row's pin stay exact.
+      const execMenuOpen = typeof useOpener === 'function' && executionsMenuOpener !== undefined
+        ? useOpener(opener => opener === executionsMenuOpener)
+        : undefined
+      const pinned = menuOpen === true || execMenuOpen === true
       const canCreate = typeof useWorkspaceAccess === 'function'
         ? useWorkspaceAccess(workspace.workspaceId, 'session/create')
         : false
@@ -1961,7 +2285,7 @@ window.__ModuleLoader__.load({
       // anywhere below it through nested child Workspaces.
       const active = containsCurrentDescendant === true || (!collapsed && containsCurrent === true)
       const ownRow = h('div', {
-        className: `wsm-topicWorkspaceRow${menuOpen ? ' wsm-menuOpen' : ''}`,
+        className: `wsm-topicWorkspaceRow${pinned ? ' wsm-menuOpen' : ''}`,
         'data-current': active ? 'true' : undefined,
         'data-drop-active': dropActive ? 'true' : undefined,
         role: 'treeitem',
@@ -1972,6 +2296,10 @@ window.__ModuleLoader__.load({
             event.preventDefault()
             event.dataTransfer.dropEffect = 'move'
             onDragOverTarget?.()
+          } else if (event.dataTransfer?.types?.includes(GROUP_DRAG_TYPE)) {
+            event.preventDefault()
+            event.dataTransfer.dropEffect = 'move'
+            onDragOverGroup?.()
           }
         },
         onDragLeave: (event) => {
@@ -1979,10 +2307,15 @@ window.__ModuleLoader__.load({
           onDragLeave?.()
         },
         onDrop: (event) => {
-          if (!event.dataTransfer?.types?.includes(SESSION_GROUP_DRAG_TYPE)) return
-          event.preventDefault()
-          event.stopPropagation()
-          onDropSession(event.dataTransfer.getData(SESSION_GROUP_DRAG_TYPE))
+          if (event.dataTransfer?.types?.includes(SESSION_GROUP_DRAG_TYPE)) {
+            event.preventDefault()
+            event.stopPropagation()
+            onDropSession(event.dataTransfer.getData(SESSION_GROUP_DRAG_TYPE))
+          } else if (event.dataTransfer?.types?.includes(GROUP_DRAG_TYPE)) {
+            event.preventDefault()
+            event.stopPropagation()
+            onDropGroup?.(event.dataTransfer.getData(GROUP_DRAG_TYPE))
+          }
         },
         ...getTriggerProps(menuTarget, undefined, menuOpener),
       }, [
@@ -2017,12 +2350,39 @@ window.__ModuleLoader__.load({
               },
             }, h(IconEllipsisOutlineRegular, { size: 14 }))
             : null,
+          // Strip order is …, ▶, +: the execution marker sits between the
+          // ellipsis and New Session, so the button that starts a Session
+          // always trails. Only a Workspace that owns executions carries the
+          // marker; one click opens the executions submenu (never the whole
+          // Workspace menu), anchored under the button like the ellipsis. It
+          // toggles: a second click on the same marker closes its submenu.
+          executions !== undefined && executions.length > 0 && typeof onRunExecutions === 'function'
+            ? h(Tooltip, {
+                key: 'executions',
+                label: t('topic.executionsWorkspace', { name: workspace.title }),
+                side: 'bottom', align: 'end', delayMs: 500, portal: true,
+              }, h('button', {
+                type: 'button',
+                className: 'wsm-topicIconBtn wsm-topicExecMarker',
+                'data-context-menu-trigger': '',
+                'aria-label': t('topic.executionsWorkspace', { name: workspace.title }),
+                'aria-haspopup': 'menu',
+                'aria-expanded': execMenuOpen === true,
+                onPointerDown: (event) => { event.stopPropagation() },
+                onClick: (event) => {
+                  event.stopPropagation()
+                  event.currentTarget.focus({ preventScroll: true })
+                  const rect = event.currentTarget.getBoundingClientRect()
+                  onRunExecutions({ x: rect.left, y: rect.bottom })
+                },
+              }, h(IconPlayOutlineRegular, { size: 14 })))
+            : null,
           canCreate
             ? h(Tooltip, {
-              key: 'create',
-              label: t('topic.newSession'),
-              shortcutKeys: newShortcut?.keys,
-              side: 'bottom', align: 'end', delayMs: 500, portal: true,
+                key: 'create',
+                label: t('topic.newSession'),
+                shortcutKeys: newShortcut?.keys,
+                side: 'bottom', align: 'end', delayMs: 500, portal: true,
             }, h('button', {
               type: 'button',
               className: 'wsm-topicIconBtn',
@@ -2043,7 +2403,7 @@ window.__ModuleLoader__.load({
         ]),
         openDelayMs: 800,
         grouped: true,
-        disabled: menuOpen === true,
+        disabled: pinned,
         copyText: workspace.path,
         copyLabel: t('topic.copy'),
         copiedLabel: t('topic.copied'),
@@ -2157,22 +2517,59 @@ window.__ModuleLoader__.load({
      * One group row inside a Workspace section: folder glyph, name, and its
      * actions. Expanding toggles the group's persisted flag. While any
      * active Session in the group's subtree is hidden behind its fold, the
-     * layer logo carries a small green badge at its top-right corner.
+     * layer logo carries a small green badge at its top-right corner. When
+     * the group owns executions, the hover strip ends with a right-aligned
+     * execution marker; a single click opens the group's executions submenu.
      */
     function TopicGroupRow({
-      group, expanded, containsCurrent, hasActive, dropActive, onToggle, onNewSession,
-      onDragOverTarget, onDropSession, onDragLeave,
-      getTriggerProps, menuOpener, useOpener, t,
+      group, expanded, containsCurrent, hasActive, dropActive, dropPosition, dragging,
+      onToggle, onNewSession, onDragStart, onDragEnd,
+      onDragOverTarget, onDropSession, onDragOverGroup, onDropGroup, onDragLeave,
+      getTriggerProps, menuOpener, useOpener,
+      executions, executionsMenuOpener, onRunExecutions, t,
     }) {
       const menuOpen = typeof useOpener === 'function'
         ? useOpener(opener => opener === menuOpener)
         : undefined
+      // The executions submenu is a separate popup with its own opener id,
+      // so the marker's expanded state and the row's pin stay exact.
+      const execMenuOpen = typeof useOpener === 'function' && executionsMenuOpener !== undefined
+        ? useOpener(opener => opener === executionsMenuOpener)
+        : undefined
+      const pinned = menuOpen === true || execMenuOpen === true
       const menuTarget = {
         kind: 'workspace-magic.group',
         value: { groupId: group.id, workspaceId: group.workspaceId },
       }
+      // Same strip order as the Workspace row (▶ before +): the execution
+      // marker comes first and New Session always trails. Only a group that
+      // owns executions carries the marker; one click opens the group's
+      // executions submenu (never the whole group menu), anchored under the
+      // button like the ellipsis. It toggles: a second click on the same
+      // marker closes its submenu.
       const actions = [
-        h(Tooltip, { key: 'new', label: t('topic.groupNew', { name: group.name }), side: 'bottom', delayMs: 500, portal: true },
+        executions !== undefined && executions.length > 0 && typeof onRunExecutions === 'function'
+          ? h(Tooltip, {
+            key: 'executions',
+            label: t('topic.executionsAria', { name: group.name }),
+            side: 'bottom', align: 'end', delayMs: 500, portal: true,
+          }, h('button', {
+            type: 'button',
+            className: 'wsm-topicIconBtn wsm-topicExecMarker',
+            'data-context-menu-trigger': '',
+            'aria-label': t('topic.executionsAria', { name: group.name }),
+            'aria-haspopup': 'menu',
+            'aria-expanded': execMenuOpen === true,
+            onPointerDown: (event) => { event.stopPropagation() },
+            onClick: (event) => {
+              event.stopPropagation()
+              event.currentTarget.focus({ preventScroll: true })
+              const rect = event.currentTarget.getBoundingClientRect()
+              onRunExecutions({ x: rect.left, y: rect.bottom })
+            },
+          }, h(IconPlayOutlineRegular, { size: 14 })))
+          : null,
+        h(Tooltip, { key: 'new', label: t('topic.groupNew', { name: group.name }), side: 'bottom', align: 'end', delayMs: 500, portal: true },
           h('button', {
             type: 'button',
             className: 'wsm-topicIconBtn',
@@ -2181,9 +2578,20 @@ window.__ModuleLoader__.load({
           }, h(IconNewChatOutlineRegular, { size: 14 }))),
       ]
       return h('div', {
-        className: `wsm-topicGroupRow${menuOpen ? ' wsm-menuOpen' : ''}`,
+        className: `wsm-topicGroupRow${pinned ? ' wsm-menuOpen' : ''}`,
         'data-current': containsCurrent ? 'true' : undefined,
         'data-drop-active': dropActive ? 'true' : undefined,
+        'data-drop-position': dropPosition,
+        'data-dragging': dragging ? 'true' : undefined,
+        draggable: true,
+        onDragStart: (event) => {
+          event.stopPropagation()
+          event.dataTransfer.effectAllowed = 'move'
+          event.dataTransfer.setData(GROUP_DRAG_TYPE, group.id)
+          event.dataTransfer.setData('text/plain', group.id)
+          onDragStart?.(group.id)
+        },
+        onDragEnd: () => { onDragEnd?.() },
         role: 'treeitem',
         'aria-expanded': expanded,
         onClick: onToggle,
@@ -2192,6 +2600,12 @@ window.__ModuleLoader__.load({
             event.preventDefault()
             event.dataTransfer.dropEffect = 'move'
             onDragOverTarget?.()
+          } else if (event.dataTransfer?.types?.includes(GROUP_DRAG_TYPE)) {
+            event.preventDefault()
+            event.dataTransfer.dropEffect = 'move'
+            const rect = event.currentTarget.getBoundingClientRect()
+            const position = groupDropPosition(event.clientY - rect.top, rect.height)
+            onDragOverGroup?.(position)
           }
         },
         onDragLeave: (event) => {
@@ -2199,10 +2613,17 @@ window.__ModuleLoader__.load({
           onDragLeave?.()
         },
         onDrop: (event) => {
-          if (!event.dataTransfer?.types?.includes(SESSION_GROUP_DRAG_TYPE)) return
-          event.preventDefault()
-          event.stopPropagation()
-          onDropSession(event.dataTransfer.getData(SESSION_GROUP_DRAG_TYPE))
+          if (event.dataTransfer?.types?.includes(SESSION_GROUP_DRAG_TYPE)) {
+            event.preventDefault()
+            event.stopPropagation()
+            onDropSession(event.dataTransfer.getData(SESSION_GROUP_DRAG_TYPE))
+          } else if (event.dataTransfer?.types?.includes(GROUP_DRAG_TYPE)) {
+            event.preventDefault()
+            event.stopPropagation()
+            const rect = event.currentTarget.getBoundingClientRect()
+            const position = groupDropPosition(event.clientY - rect.top, rect.height)
+            onDropGroup?.(event.dataTransfer.getData(GROUP_DRAG_TYPE), position)
+          }
         },
         ...getTriggerProps(menuTarget, undefined, menuOpener),
       }, [
@@ -2420,6 +2841,11 @@ window.__ModuleLoader__.load({
       const [dropGroupId, setDropGroupId] = useState(undefined)
       const [dropWorkspaceId, setDropWorkspaceId] = useState(undefined)
       const draggingSessionRef = useRef(undefined)
+      /** Group row being dragged, and the group row (with before/inside/after) or Workspace row under it. */
+      const [draggingGroupId, setDraggingGroupId] = useState(undefined)
+      const [groupDrop, setGroupDrop] = useState(undefined)
+      const [groupDropWorkspaceId, setGroupDropWorkspaceId] = useState(undefined)
+      const draggingGroupRef = useRef(undefined)
       const setDragging = (id) => {
         draggingSessionRef.current = id
         setDraggingSessionId(id)
@@ -2429,6 +2855,47 @@ window.__ModuleLoader__.load({
         setDraggingSessionId(undefined)
         setDropGroupId(undefined)
         setDropWorkspaceId(undefined)
+      }
+      const setGroupDragging = (id) => {
+        draggingGroupRef.current = id
+        setDraggingGroupId(id)
+      }
+      const endGroupDrag = () => {
+        draggingGroupRef.current = undefined
+        setDraggingGroupId(undefined)
+        setGroupDrop(undefined)
+        setGroupDropWorkspaceId(undefined)
+      }
+      /**
+       * Drop one group row onto another group row. `before`/`after` reorder it
+       * among the target's siblings; `inside` nests it under the target. The
+       * Host refuses a move that would cross Workspaces, form a cycle, exceed
+       * the depth cap, or collide with a sibling's name, and reports why.
+       */
+      const dropGroupOntoGroup = (target, position, draggedId) => {
+        endGroupDrag()
+        if (draggedId === undefined || draggedId === target.id) return
+        const dragged = groupsState.groups.find(group => group.id === draggedId)
+        if (dragged === undefined || dragged.workspaceId !== target.workspaceId) return
+        if (position === 'inside') {
+          if (dragged.parentId === target.id) return
+          actions.moveGroup(dragged.id, { parentId: target.id })
+          if (target.expanded === false) actions.setGroupExpanded(target.id, true)
+          return
+        }
+        actions.moveGroup(dragged.id, {
+          parentId: target.parentId,
+          ...(position === 'before' ? { beforeId: target.id } : { afterId: target.id }),
+        })
+      }
+      /** Dropping a group onto a Workspace header moves it to the Workspace's top level. */
+      const dropGroupIntoWorkspace = (workspace, draggedId) => {
+        endGroupDrag()
+        if (draggedId === undefined) return
+        const dragged = groupsState.groups.find(group => group.id === draggedId)
+        if (dragged === undefined || dragged.workspaceId !== workspace.workspaceId) return
+        if (dragged.parentId === undefined) return
+        actions.moveGroup(dragged.id, { parentId: undefined })
       }
       /**
        * Move one Session into a group (or back to its Workspace's ungrouped area)
@@ -2828,7 +3295,7 @@ window.__ModuleLoader__.load({
       /**
        * Render one group's Session list the way the shipped browser folds:
        * a watermark starts at five non-blank rows, rises to cover every
-       * attention-bearing (and viewed) row, grows by ten on each Show more,
+       * attention-bearing (and viewed) row, grows by five on each Show more,
        * and offers "Show less" whenever a visible row is not active.
        * "Show less" folds every inactive row, not just the rows above the
        * base watermark — but a list with no active row keeps its
@@ -3014,23 +3481,46 @@ window.__ModuleLoader__.load({
             containsCurrent: currentGroupIds.has(group.id),
             hasActive,
             dropActive: dropGroupId === group.id,
+            dropPosition: groupDrop?.id === group.id ? groupDrop.position : undefined,
+            dragging: draggingGroupId === group.id,
             onToggle: () => {
               if (expanded) clearWatermarksForSubtree(group.id)
               actions.setGroupExpanded(group.id, !expanded)
             },
             onNewSession: (entry) => { void actions.startSessionInGroup(entry) },
+            onDragStart: (id) => { setGroupDragging(id) },
+            onDragEnd: endGroupDrag,
             onDragOverTarget: () => {
               if (draggingSessionRef.current !== undefined) setDropGroupId(group.id)
             },
+            onDragOverGroup: (position) => {
+              if (draggingGroupRef.current === undefined) return
+              if (draggingGroupRef.current === group.id) return
+              setGroupDrop(current => (current?.id === group.id && current.position === position
+                ? current
+                : { id: group.id, position }))
+              setGroupDropWorkspaceId(undefined)
+            },
             onDragLeave: () => {
               setDropGroupId(current => (current === group.id ? undefined : current))
+              setGroupDrop(current => (current?.id === group.id ? undefined : current))
             },
             onDropSession: (id) => {
               if (id === undefined || id === '') return
               dropSessionIntoGroup(group, id)
             },
+            onDropGroup: (id, position) => {
+              if (id === undefined || id === '') return
+              dropGroupOntoGroup(group, position, id)
+            },
             getTriggerProps,
             menuOpener: `wsm-group-menu:${group.id}`,
+            executions: executionsOf(groupsState, group.workspaceId, group.id),
+            executionsMenuOpener: `wsm-group-executions:${group.id}`,
+            onRunExecutions: menuFacts.toggleExecutions?.(`wsm-group-executions:${group.id}`, {
+              kind: 'workspace-magic.executions',
+              value: { groupId: group.id, workspaceId: group.workspaceId },
+            }),
             useOpener: menuFacts.useOpener,
             t,
           }),
@@ -3106,19 +3596,30 @@ window.__ModuleLoader__.load({
             containsCurrentDescendant: currentWorkspaceAncestors.has(id),
             onToggle: () => { toggleCollapse(id) },
             onCreate: () => { createInWorkspace(id) },
-            dropActive: dropWorkspaceId === id,
+            dropActive: dropWorkspaceId === id || groupDropWorkspaceId === id,
             onDragOverTarget: () => {
               if (draggingSessionRef.current !== undefined) {
                 setDropWorkspaceId(id)
                 setDropGroupId(undefined)
               }
             },
+            onDragOverGroup: () => {
+              if (draggingGroupRef.current !== undefined && draggingGroupRef.current !== id) {
+                setGroupDropWorkspaceId(id)
+                setGroupDrop(undefined)
+              }
+            },
             onDragLeave: () => {
               setDropWorkspaceId(current => (current === id ? undefined : current))
+              setGroupDropWorkspaceId(current => (current === id ? undefined : current))
             },
             onDropSession: (sessionId) => {
               if (sessionId === undefined || sessionId === '') return
               dropSessionIntoWorkspace(workspace, sessionId)
+            },
+            onDropGroup: (groupId) => {
+              if (groupId === undefined || groupId === '') return
+              dropGroupIntoWorkspace(workspace, groupId)
             },
             newShortcut: menuFacts.newShortcut,
             home,
@@ -3126,6 +3627,16 @@ window.__ModuleLoader__.load({
             toggleMenu: menuFacts.toggleMenu,
             useOpener: menuFacts.useOpener,
             useWorkspaceAccess: menuFacts.useWorkspaceAccess,
+            executions: executionsOf(groupsState, id, undefined),
+            executionsMenuOpener: `wsm-workspace-executions:${id}`,
+            onRunExecutions: menuFacts.toggleExecutions?.(`wsm-workspace-executions:${id}`, {
+              kind: 'workspace-magic.executions',
+              value: {
+                workspaceId: id,
+                path: workspace.path,
+                displayTitle: workspace.title,
+              },
+            }),
             t,
           }),
           isCollapsed ? null : h('div', { key: 'body', role: 'group' }, [
@@ -3212,6 +3723,31 @@ window.__ModuleLoader__.load({
           closeDialog()
           groups.load()
         })
+        // A Workspace registered while the app runs may point at a directory
+        // that already carries a project document (cloned, pulled, or added
+        // from another machine). The Host adopts such a document on its next
+        // `state` read, so re-read whenever the set of Workspaces changes;
+        // only then can the new Workspace's checkbox start out checked and
+        // its groups appear without a reload.
+        ctx.effect(() => {
+          const list = ctx.get('workspaces')?.list
+          if (list === undefined) return () => {}
+          let known
+          let first = true
+          const check = () => {
+            const items = list.getSnapshot?.()?.items ?? []
+            const ids = items.map(entry => entry.workspaceId).sort().join('\n')
+            if (ids === known) return
+            known = ids
+            // The first pass only records the current set; `load()` above
+            // already covers it.
+            if (first) { first = false; return }
+            groups.load()
+          }
+          check()
+          const unsubscribe = list.subscribe?.(check)
+          return () => { unsubscribe?.() }
+        }, 'workspace-magic: adopt project documents of new workspaces')
 
         /** Persist one mutation and publish the returned document. */
         const mutate = async (op, payload) => {
@@ -3240,16 +3776,27 @@ window.__ModuleLoader__.load({
 
         /**
          * Concatenate the prompts of one ancestor chain (root first) into the
-         * one plain text handed to the Host as a Session's hidden context. Each
-         * stored prompt is kept verbatim, blank levels are skipped, and the
-         * remaining levels are separated by a single space: no label, heading,
-         * or other explanatory wording is added between or around them.
+         * one plain text handed to the Host as a Session's hidden context. A
+         * non-empty group directory contributes the fixed leading prompt
+         * "请在 <directory> 路径下开展工作"; with nested groups only the
+         * nearest directory down the chain is used. Each stored prompt is kept
+         * verbatim, blank levels are skipped, and the remaining pieces are
+         * separated by a single space.
          * @param {object[]} chain - ancestor groups in root-to-group order.
          * @returns {string} the assembled prompt; empty when no level speaks.
          */
         function assemblePrompt(chain) {
-          return chain
-            .map(entry => (typeof entry.prompt === 'string' ? entry.prompt : ''))
+          let nearestDirectory = ''
+          for (let index = chain.length - 1; index >= 0; index -= 1) {
+            const directory = chain[index].directory
+            if (typeof directory === 'string' && directory.trim() !== '') {
+              nearestDirectory = directory.trim()
+              break
+            }
+          }
+          const directoryPrompt = nearestDirectory === '' ? '' : `请在 ${nearestDirectory} 路径下开展工作`
+          return [directoryPrompt, ...chain
+            .map(entry => (typeof entry.prompt === 'string' ? entry.prompt : ''))]
             .filter(text => text.trim() !== '')
             .join(' ')
         }
@@ -3532,8 +4079,8 @@ window.__ModuleLoader__.load({
               notify(`${t('error.create')} — ${error instanceof Error ? error.message : String(error)}`)
             }
           },
-          createGroup: (workspaceId, name, prompt, sessionId, parentId) => attempt(t('error.save'), async () => {
-            const value = await call('createGroup', { workspaceId, name, prompt, parentId })
+          createGroup: (workspaceId, name, prompt, sessionId, parentId, directory) => attempt(t('error.save'), async () => {
+            const value = await call('createGroup', { workspaceId, name, prompt, parentId, directory })
             groups.publish(value)
             const created = (value.groups ?? []).find(group => group.workspaceId === workspaceId
               && (group.parentId ?? undefined) === parentId
@@ -3554,8 +4101,8 @@ window.__ModuleLoader__.load({
           setGroupExpanded: (id, expanded) => attempt(t('error.save'), async () => {
             await mutate('setExpanded', { id, expanded })
           }),
-          editGroup: (id, name, prompt) => attempt(t('error.save'), async () => {
-            await mutate('editGroup', { id, name, prompt })
+          editGroup: (id, name, prompt, directory) => attempt(t('error.save'), async () => {
+            await mutate('editGroup', { id, name, prompt, directory })
             closeDialog()
             notify(t('notice.edited', { name }))
           }),
@@ -3563,6 +4110,10 @@ window.__ModuleLoader__.load({
             await mutate('deleteGroup', { id })
             closeDialog()
             notify(t('notice.deleted', { name }))
+          }),
+          /** Drag-and-drop reorders or re-nests a group; the Host validates the move. */
+          moveGroup: (id, placement) => attempt(t('error.save'), async () => {
+            await mutate('moveGroup', { id, ...placement })
           }),
           /** Drag-and-drop takes a Session from its current group into another. */
           moveSessionToGroup: (group, sessionId) => attempt(t('error.save'), async () => {
@@ -3720,16 +4271,31 @@ window.__ModuleLoader__.load({
         // Creating a group belongs to the topic-grouping view: only there does
         // the Workspace menu gain one row alongside every shipped row (rename,
         // archive-all, delete, reveal). In the shipped grouping modes the
-        // contribution resolves to nothing, so the right-click menu is the
-        // shipped menu, unextended.
+        // group and execution rows resolve to nothing, so the right-click
+        // menu is the shipped menu plus the project-persistence toggle.
+        // `persistRowWorkspaceId` is declared first so the resolver below
+        // never sees an uninitialized binding.
+        let persistRowWorkspaceId
         ctx.effect(() => ctx.contextMenus.register({
           id: 'workspace-magic.groups',
           target: 'workspace',
           order: 150,
           observe: menuSources,
           resolve: ({ workspaceId, path, displayTitle }) => {
-            if (modeStore.getSnapshot() !== 'topic') return []
             const state = groups.store.getSnapshot()
+            // Project persistence is a property of the Workspace, not of the
+            // topic view, so its row appears in every grouping mode. It
+            // resolves first so the wrapped Menu learns the Workspace before
+            // the rows below are built.
+            const projectBacked = state.persistence?.[workspaceId] === true
+            persistRowWorkspaceId = workspaceId
+            const persistRow = {
+              id: PERSIST_ROW_ID,
+              label: t('persist.project'),
+              icon: { key: 'workspace-magic.persist' },
+              run: () => { void toggleProjectPersistence(workspaceId, path, !projectBacked) },
+            }
+            if (modeStore.getSnapshot() !== 'topic') return [persistRow]
             // Workspace-level executions only: group-owned executions belong
             // to their own group's menu and manager, never to the Workspace.
             const executions = (state.executions ?? []).filter(entry => entry.workspaceId === workspaceId
@@ -3761,17 +4327,36 @@ window.__ModuleLoader__.load({
                 id: 'run-execution',
                 label: t('execMenu.run'),
                 icon: { key: 'workspace-magic.run' },
-                children: executions.map(execution => ({
-                  id: `run-${encodeURIComponent(execution.id)}`,
-                  label: execution.name,
-                  icon: { key: 'workspace-magic.run' },
-                  run: () => { actions.runExecution(execution) },
-                })),
+                children: executionRunRows(executions, actions),
               })
             }
+            rows.push({ ...persistRow, separatorBefore: true })
             return rows
           },
         }), 'workspace-magic: workspace context menu')
+
+        /**
+         * Move one Workspace's groups and executions between this machine and
+         * its project directory, then publish the Host's answer. A failure is
+         * reported and leaves the checkbox where it was.
+         * @param {string} workspaceId - Workspace to switch.
+         * @param {string} workspacePath - its directory, the project root.
+         * @param {boolean} enabled - whether the records should live in the project.
+         */
+        const toggleProjectPersistence = async (workspaceId, workspacePath, enabled) => {
+          try {
+            const value = await call('setPersistence', { workspaceId, path: workspacePath, enabled })
+            groups.publish(value)
+            notify(t(enabled ? 'persist.enabled' : 'persist.disabled', {
+              directory: value.projectDirectory ?? '.dsh/dsh-workspace-magic/',
+            }))
+          } catch (error) {
+            notify(`${t('persist.failed')} — ${error instanceof Error ? error.message : String(error)}${t('persist.retry')}`)
+          }
+        }
+
+        // Declared before the contribution above so the resolver never sees
+        // an uninitialized binding.
 
         /** Directory of one Workspace, from the Workspace controller snapshot. */
         const workspacesSnapshot = () => ctx.get('workspaces')?.list?.getSnapshot?.()
@@ -3835,6 +4420,22 @@ window.__ModuleLoader__.load({
                       return
                     }
                     ctx.contextMenus.open(target, point, { opener: button })
+                  },
+                  /**
+                    * The execution marker's toggle, bound to one row's opener
+                    * and executions target up front so the row's click handler
+                    * only supplies the anchor point. Same toggle semantics as
+                    * the ellipsis: a click while this opener's submenu is up
+                    * closes it, otherwise the submenu opens under the marker.
+                    * Unlike the row's right-click menu this popup lists only
+                    * the row's executions (run / manage), never its group rows.
+                    */
+                  toggleExecutions: (opener, target) => (point) => {
+                    if (ctx.contextMenus.opener.getSnapshot() === opener) {
+                      ctx.contextMenus.close()
+                      return
+                    }
+                    ctx.contextMenus.open(target, point, { opener })
                   },
                   useWorkspaceAccess: (workspaceId, action) => {
                     const source = remoteAccess?.source?.('workspace', workspaceId, action)
@@ -3954,12 +4555,7 @@ window.__ModuleLoader__.load({
                   id: 'run-execution',
                   label: t('execMenu.run'),
                   icon: { key: 'workspace-magic.run' },
-                  children: executions.map(execution => ({
-                    id: `run-${encodeURIComponent(execution.id)}`,
-                    label: execution.name,
-                    icon: { key: 'workspace-magic.run' },
-                    run: () => { actions.runExecution(execution) },
-                  })),
+                  children: executionRunRows(executions, actions),
                 },
               ]),
               {
@@ -3979,9 +4575,56 @@ window.__ModuleLoader__.load({
             ]
             return rows
           },
-        }), 'workspace-magic: group row context menu')
+       }), 'workspace-magic: group row context menu')
 
-        ctx.slots.inject('contextMenu.icon', function* () {
+        /**
+         * The execution marker's own menu (topic view only). The marker sits
+         * on a Workspace or group row that owns executions, and its single
+         * click opens exactly the row's executions — "Manage executions" and
+         * the "Run ▸ name" submenu — never the row's other actions (new
+         * group, edit, delete), which stay on the right-click menu. Both the
+         * Workspace and group targets funnel into this one family, so the
+         * marker and the row's right-click menu share one execution list.
+         */
+        ctx.effect(() => ctx.contextMenus.register({
+          id: 'workspace-magic.executions',
+          target: 'workspace-magic.executions',
+          order: 100,
+          observe: menuSources,
+          resolve: (target) => {
+            if (modeStore.getSnapshot() !== 'topic') return []
+            const state = groups.store.getSnapshot()
+            if (state.status !== 'ready') return []
+            const groupId = target.groupId
+            const workspaceId = target.workspaceId
+            const executions = executionsOf(state, workspaceId, groupId)
+            if (executions.length === 0) return []
+            const scope = groupId === undefined
+              ? { workspaceId, cwd: target.path, workspaceTitle: target.displayTitle }
+              : {
+                workspaceId,
+                groupId,
+                cwd: workspacePath(workspaceId),
+                workspaceTitle: workspaceTitle(workspaceId),
+              }
+            return [
+              {
+                id: 'manage-executions',
+                label: t('execMenu.manage'),
+                icon: { key: 'workspace-magic.manage' },
+                run: () => { openDialog({ kind: 'execution.manage', ...scope }) },
+              },
+              {
+                id: 'run-execution',
+                label: t('execMenu.run'),
+                icon: { key: 'workspace-magic.run' },
+                children: executionRunRows(executions, actions),
+              },
+            ]
+          },
+        }), 'workspace-magic: execution marker menu')
+
+       ctx.slots.inject('contextMenu.icon', function* () {
           for (const [key, Icon] of Object.entries({
             'workspace-magic.new-group': IconFolderOpenRegular,
             'workspace-magic.group': IconLayersOutlineRegular,
@@ -3991,12 +4634,37 @@ window.__ModuleLoader__.load({
             'workspace-magic.delete': IconTrashOutlineRegular,
             'workspace-magic.run': IconPlayOutlineRegular,
             'workspace-magic.manage': IconSettingsOutlineRegular,
+            'workspace-magic.persist': IconLayersOutlineRegular,
           })) {
             yield ctx.slots.register({ name: 'contextMenu.icon', key }, Icon)
           }
         })
 
         /* --------------------------------------------------- topic-grouping view */
+
+        /**
+         * Draw the Workspace context menu's project-persistence row as a
+         * checked or unchecked toggle. A data action cannot carry a checked
+         * state, so this reuses the Menu's own trailing check — the same mark
+         * the view-options menu uses for its current row — driven through
+         * `selectedIds`. The row is matched by its action id's last segment,
+         * which this plugin owns, so an upstream change to how the menu
+         * encodes provider ids leaves the mark intact.
+         * @param {object} props - props on their way to the shipped `Menu`.
+         * @returns {object} the same props, with the row's check requested.
+         */
+        const drawPersistenceCheck = (props) => {
+          const rows = Array.isArray(props.items) ? props.items : []
+          const row = rows.find(entry => typeof entry?.id === 'string'
+            && entry.id.slice(entry.id.lastIndexOf('/') + 1) === PERSIST_ROW_ID)
+          if (row === undefined) return props
+          const checked = persistRowWorkspaceId !== undefined
+            && groups.store.getSnapshot().persistence?.[persistRowWorkspaceId] === true
+          if (!checked) return props
+          const selectedIds = Array.isArray(props.selectedIds) ? [...props.selectedIds] : []
+          if (!selectedIds.includes(row.id)) selectedIds.push(row.id)
+          return { ...props, selectedIds }
+        }
 
         /**
          * Add "Topic grouping" to the shipped view-options menu's grouping
@@ -4007,10 +4675,12 @@ window.__ModuleLoader__.load({
          * shipped "Group by" heading) gains the extra row; every other menu
          * and every other shipped grouping row renders unchanged. The wrapped
          * menu never touches the section header or its controls.
+         * The one thing any other menu may gain is the checked state of this
+         * plugin's own project-persistence row (see
+         * {@link drawPersistenceCheck}); nothing else about them changes.
          */
         const installTopicGroupingMenu = () => {
-          // The shipped browser requires `.../primitives/client`; this plugin
-          // requires the bare package. Both names normally resolve to one
+          // The shipped browser requires `.../primitives/client`; this plugin          // requires the bare package. Both names normally resolve to one
           // module record, but a providing table can keep two export objects,
           // so patch every reachable one and restore each on unload.
           const targets = [primitives]
@@ -4042,7 +4712,10 @@ window.__ModuleLoader__.load({
                 && items.some(entry => entry.id === 'workspace-tree')
                 && items.some(entry => entry.id === 'flat')
               if (!isViewOptions || items.some(entry => entry.id === 'topic')) {
-                return h(original, props)
+                // Any other menu is left as shipped, except that the
+                // Workspace context menu's project-persistence row gets its
+                // checked state drawn here.
+                return h(original, drawPersistenceCheck(props))
               }
               const topic = {
                 id: 'topic',

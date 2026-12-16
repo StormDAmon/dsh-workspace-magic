@@ -71,3 +71,18 @@ test('follows current membership and ignores unrelated prompts', () => {
   )
   assert.equal(promptEntries([], 's1').length, 0)
 })
+
+test('shows the nearest non-empty directory prompt and lists it first', () => {
+  const groups = [
+    { id: 'root', name: 'Root', prompt: 'Root rules', directory: '/repo', sessionIds: [] },
+    { id: 'mid', name: 'Mid', prompt: 'Mid rules', directory: ' /repo/docs ', sessionIds: ['s1'], parentId: 'root' },
+    { id: 'leaf', name: 'Leaf', prompt: '', directory: '   ', sessionIds: [], parentId: 'mid' },
+    { id: 'none', name: 'None', prompt: '', sessionIds: [] },
+  ]
+  assert.deepEqual(JSON.parse(JSON.stringify(promptEntries(groups, 's1'))), [
+    { name: 'Mid', text: '请在 /repo/docs 路径下开展工作' },
+    { name: 'Root', text: 'Root rules' },
+    { name: 'Mid', text: 'Mid rules' },
+  ])
+  assert.equal(promptEntries(groups, 's1').some(entry => entry.text.includes('/repo 路径')), false)
+})

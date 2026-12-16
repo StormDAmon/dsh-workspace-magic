@@ -51,3 +51,26 @@ test('keeps each stored prompt verbatim, including its own line breaks', () => {
   ]
   assert.equal(assemblePrompt(chain), 'Line one\nLine two Line three')
 })
+
+test('adds the fixed directory prompt as a leading prefix', () => {
+  const chain = [
+    { id: 'root', name: 'Root', prompt: 'Root rules.', directory: '/repo/app' },
+    { id: 'leaf', parentId: 'root', name: 'Leaf', prompt: 'Leaf rules.' },
+  ]
+  assert.equal(assemblePrompt(chain), '请在 /repo/app 路径下开展工作 Root rules. Leaf rules.')
+})
+
+test('nested groups use only the nearest non-empty directory', () => {
+  const chain = [
+    { id: 'root', name: 'Root', prompt: 'Root rules.', directory: '/repo' },
+    { id: 'mid', parentId: 'root', name: 'Mid', prompt: 'Mid rules.', directory: '/repo/docs' },
+    { id: 'leaf', parentId: 'mid', name: 'Leaf', prompt: 'Leaf rules.', directory: '  ' },
+  ]
+  assert.equal(assemblePrompt(chain), '请在 /repo/docs 路径下开展工作 Root rules. Mid rules. Leaf rules.')
+  assert.equal(assemblePrompt(chain).includes('/repo '), false, 'the outer directory prompt is not repeated')
+})
+
+test('a group without a directory or prompt produces no directory wording', () => {
+  assert.equal(assemblePrompt([{ id: 'a', name: 'A', prompt: 'Only prompt.' }]), 'Only prompt.')
+  assert.equal(assemblePrompt([{ id: 'a', name: 'A', directory: '' }]), '')
+})
