@@ -131,7 +131,7 @@ window.__ModuleLoader__.load({
     const TOPIC_SESSION_WATERMARK_BASE = 5
     /** Extra Session rows each "Show more" reveals. */
     const TOPIC_SESSION_WATERMARK_STEP = 5
-    /** Minimum Session rows kept outside inactive folding across the whole topic tree. */
+    /** Minimum real Session rows every list (each group, and each Workspace's ungrouped rows) keeps outside inactive folding. */
     const TOPIC_SESSION_FOLD_KEEP = 2
     /** A Session updated this recently stays visible through the inactive-row fold. */
     const ACTIVITY_WINDOW_MS = 5 * 60_000
@@ -221,6 +221,8 @@ window.__ModuleLoader__.load({
       'terminal.resizeValue': '高度 {height} 像素',
       'terminal.closeTab': '关闭分页',
       'terminal.closeTabNamed': '关闭分页：{name}',
+      'terminal.closeOtherTabs': '关闭其他',
+      'terminal.closeAllTabs': '关闭所有',
       'terminal.tabs': '终端分页',
       'terminal.empty': '还没有终端',
       'terminal.emptyHint': '点击下面的按钮新建一个终端。',
@@ -251,6 +253,7 @@ window.__ModuleLoader__.load({
       'create.subgroup.title': '新增分组',
       'create.prompt': '分组提示词',
       'create.prompt.placeholder': '例如：请聚焦在XX模块开展工作。',
+      'prompt.projectPrefix': '本工程内的：',
       'directory.label': '分组目录',
       'directory.placeholder': '输入目录路径，或点击右侧「浏览」选择',
       'directory.browse': '浏览',
@@ -290,9 +293,11 @@ window.__ModuleLoader__.load({
       'view.topic': '神奇分组',
       'order.active': '活动置顶',
       'topic.groupNew': '在「{name}」里新建会话',
+      'topic.groupHasExecutions': '已配置执行',
       'topic.groupUnread': '已折叠，内有未读新事件',
       'topic.groupFailed': '已折叠，内有报错',
       'topic.groupCritical': '已折叠，内有严重异常',
+      'topic.groupRunning': '已折叠，内有运行中的会话',
       'topic.status.running': '运行中',
       'topic.status.unread': '未读',
       'topic.status.failed': '报错',
@@ -407,6 +412,8 @@ window.__ModuleLoader__.load({
       'terminal.resizeValue': '{height} pixels high',
       'terminal.closeTab': 'Close tab',
       'terminal.closeTabNamed': 'Close tab: {name}',
+      'terminal.closeOtherTabs': 'Close others',
+      'terminal.closeAllTabs': 'Close all',
       'terminal.tabs': 'Terminal tabs',
       'terminal.empty': 'No terminal open',
       'terminal.emptyHint': 'Click the button below to start a terminal.',
@@ -437,6 +444,7 @@ window.__ModuleLoader__.load({
       'create.subgroup.title': 'New subgroup',
       'create.prompt': 'Group prompt',
       'create.prompt.placeholder': 'For example: focus your work on the XX module.',
+      'prompt.projectPrefix': 'Within this project: ',
       'directory.label': 'Group directory',
       'directory.placeholder': 'Enter a directory path, or click Browse to choose one',
       'directory.browse': 'Browse',
@@ -476,9 +484,11 @@ window.__ModuleLoader__.load({
       'view.topic': 'Magic groups',
       'order.active': 'Activity first',
       'topic.groupNew': 'New session in "{name}"',
+      'topic.groupHasExecutions': 'Executions configured',
       'topic.groupUnread': 'Folded with unread new events inside',
       'topic.groupFailed': 'Folded with an error inside',
       'topic.groupCritical': 'Folded with a critical error inside',
+      'topic.groupRunning': 'Folded with a running Session inside',
       'topic.status.running': 'Running',
       'topic.status.unread': 'Unread',
       'topic.status.failed': 'Error',
@@ -697,6 +707,13 @@ window.__ModuleLoader__.load({
 .wsm-topicGroupBadge[data-state='unread']{background:var(--dsw-alias-state-success-primary)}
 .wsm-topicGroupBadge[data-state='failed']{background:var(--dsw-alias-state-warn-primary)}
 .wsm-topicGroupBadge[data-state='critical']{background:var(--dsw-alias-state-error-primary)}
+/* A running folded group has a single quiet arc, without the filled badge's
+   pale halo or a second, stationary track competing with its motion. The
+   whole ring rotates around its own centre; it must not borrow the Session
+   loader's breathing inner arc and fixed outer track at this small size. */
+.wsm-topicGroupBadge.wsm-topicGroupSpinner{position:absolute;top:-4px;right:-4px;box-sizing:border-box;width:10px;height:10px;border:1px solid transparent;border-top-color:var(--dsw-alias-label-tertiary);border-right-color:var(--dsw-alias-label-tertiary);border-radius:50%;box-shadow:none;animation:wsm-topic-group-spin 1.2s linear infinite}
+@keyframes wsm-topic-group-spin{to{transform:rotate(360deg)}}
+@media (prefers-reduced-motion:reduce){.wsm-topicGroupBadge.wsm-topicGroupSpinner{animation:none}}
 /* Group row: like the workspace row, the group logo swaps to the expand
    triangle on hover — only one icon cell shows at a time. */
 .wsm-topicGroupRow .wsm-topicChevron{display:none}
@@ -925,6 +942,31 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
       selectionInactiveBackground: '#2a2a33',
     })
 
+    /**
+     * Directory a manual terminal starts in: the Workspace of the Session in
+     * the main view. A subagent or side Session resolves to its nearest
+     * ordinary ancestor, matching the sidebar's selected-row rule. The live
+     * Session list already knows this relationship, so opening a terminal
+     * needs neither a Session-specific route nor a Conversation DOM lookup.
+     * With no current Session the Host retains its home-directory fallback.
+     * @param {object} ctx - plugin client context.
+     * @returns {string|undefined} absolute Workspace path, when one is known.
+     */
+    function currentSessionWorkspacePath(ctx) {
+      const sessions = ctx.get('sessions')?.list?.getSnapshot?.()
+      const byId = sessions?.byId ?? {}
+      let session = Object.values(byId).find(row => (row.retainedBy?.mainView ?? 0) > 0)
+      const seen = new Set()
+      while (session !== undefined && !seen.has(session.id)) {
+        if (session.origin !== 'subagent' && session.origin !== 'side') break
+        seen.add(session.id)
+        session = byId[session.parentId]
+      }
+      if (session?.id === undefined) return undefined
+      const items = ctx.get('workspaces')?.list?.getSnapshot?.()?.items ?? []
+      return items.find(workspace => workspace.sessionIds?.includes(session.id))?.path
+    }
+
     /** Insert the vendored xterm stylesheet once; the plugin unload removes it. */
     function installTerminalStyle(css) {
       const id = 'workspace-magic-terminal-css'
@@ -945,13 +987,18 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
      * mirrors their state into a store the dock subscribes to.
      */
     function createTerminalSource({ onAutoMinimize } = {}) {
+      // The launcher renders from this value before the first publish, so it
+      // has to carry every field a published snapshot has: a missing
+      // `unreadCount` is `undefined`, which the badge would paint as text.
       const store = createStore({
         open: false,
         activeId: null,
         tabs: [],
+        unreadCount: 0,
         syncing: false,
         starting: 0,
         error: null,
+        reconnecting: [],
       })
       /** @type {Map<string, object>} */
       const records = new Map()
@@ -2056,7 +2103,7 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
      */
     function TerminalDock(props) {
       const {
-        useTerminal, terminal, loadTerminalChunk, notify, launcherFocus, t,
+        useTerminal, terminal, loadTerminalChunk, closeTab, notify, launcherFocus, t,
       } = props
       const state = useTerminal(value => value)
       const open = state.open === true
@@ -2078,6 +2125,8 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
       const titleId = useId()
       const bodyId = useId()
       const reconnecting = state.reconnecting ?? []
+      const contextMenu = props.useContextMenu()
+      const getTriggerProps = contextMenu?.getTriggerProps ?? (() => ({}))
 
       useEffect(() => {
         if (!open || chunk !== null) return undefined
@@ -2198,6 +2247,9 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
         try {
           await terminal.create({
             title: terminalTabTitle(state.tabs, t('terminal.defaultTitle')),
+            // Resolve on click: switching Sessions while this root-scoped dock
+            // stays mounted must change the next terminal's initial directory.
+            cwd: props.currentWorkspacePath(),
           })
         } catch (caught) {
           if (caught?.code === 'terminal/unavailable'
@@ -2217,31 +2269,12 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
         }
       }
 
-      const closeTab = async (id) => {
-        const wasActive = id === state.activeId
-        try {
-          await terminal.close(id)
-        } catch (caught) {
-          const message = caught instanceof Error ? caught.message : String(caught)
-          notify(`${t('terminal.closeError')} — ${message}`)
-          return
-        }
-        // The close button and the focused xterm unmount with the tab; put
-        // focus on the neighbour the store just selected so keyboard users are
-        // not dropped onto the document body.
-        if (wasActive && open) {
-          window.requestAnimationFrame(() => {
-            const dock = dockRef.current
-            if (dock === null) return
-            const selected = dock.querySelector('[role="tab"][aria-selected="true"]')
-            const pane = dock.querySelector('.wsm-terminalPane[data-active="true"] textarea')
-            const target = pane ?? selected
-              ?? dock.querySelector('.wsm-terminalNew:not([disabled])')
-              ?? dock.querySelector('.wsm-terminalEmpty button')
-              ?? dock
-            target?.focus?.({ preventScroll: true })
-          })
-        }
+      /** Double-click only the unused tab-strip space to open a terminal. */
+      const onTabStripDoubleClick = (event) => {
+        if (event.target !== event.currentTarget || chunk === null || creatingRef.current) return
+        event.preventDefault()
+        event.stopPropagation()
+        void createTab()
       }
 
       const onTabKeyDown = (event, index) => {
@@ -2351,6 +2384,7 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
           className: 'wsm-terminalTabs',
           role: 'tablist',
           'aria-labelledby': titleId,
+          onDoubleClick: onTabStripDoubleClick,
         }, state.tabs.map((tab, index) => {
           const active = tab.id === state.activeId
           const tabLabel = `${tab.title} — ${tab.state === 'running'
@@ -2361,6 +2395,10 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
             className: 'wsm-terminalTab',
             role: 'presentation',
             'data-active': active ? 'true' : 'false',
+            ...getTriggerProps(() => ({
+              kind: 'workspace-magic.terminal-tab',
+              value: { id: tab.id, ids: terminal.store.getSnapshot().tabs.map(entry => entry.id) },
+            }), { tabIndex: -1 }),
           }, [
             h('span', {
               key: 'state',
@@ -2379,7 +2417,13 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
               'aria-label': tabLabel,
               tabIndex: active ? 0 : -1,
               onClick: () => { terminal.activate(tab.id) },
-              onKeyDown: event => { onTabKeyDown(event, index) },
+              ...getTriggerProps(() => ({
+                kind: 'workspace-magic.terminal-tab',
+                value: { id: tab.id, ids: terminal.store.getSnapshot().tabs.map(entry => entry.id) },
+              }), {
+                tabIndex: active ? 0 : -1,
+                onKeyDown: event => { onTabKeyDown(event, index) },
+              }),
             }, tab.title),
             h('button', {
               key: 'close',
@@ -3950,20 +3994,20 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
     }
 
     /**
-     * Rows a folded list keeps, in list order, consuming one tree-wide keep
-     * budget. The first TOPIC_SESSION_FOLD_KEEP real Session rows count whether
-     * active or inactive; active rows beyond those positions also survive.
-     * Blank drafts neither fold nor consume the budget. The caller invokes this
-     * for every list in display order, including expanded lists: their first
-     * two real rows are visible too, because the ordinary watermark is at least
-     * five. One Session must never consume the budget twice in separate lists.
+     * Rows a folded list keeps, in list order. The keep is per list: every
+     * group's Sessions and every Workspace's ungrouped Sessions own their own
+     * TOPIC_SESSION_FOLD_KEEP budget, so no list can spend another list's
+     * rows. The first two real Session rows of the list count whether active
+     * or inactive; active rows beyond those positions also survive. Blank
+     * drafts neither fold nor consume the budget.
      */
-    function keptFoldedRows(sessionIds, foldsAway, isBlank, globalKeep) {
+    function keptFoldedRows(sessionIds, foldsAway, isBlank) {
       const kept = new Set()
+      let remaining = TOPIC_SESSION_FOLD_KEEP
       for (const sessionId of sessionIds) {
         if (isBlank(sessionId)) continue
-        if (globalKeep.remaining > 0 || !foldsAway(sessionId)) kept.add(sessionId)
-        if (globalKeep.remaining > 0) globalKeep.remaining -= 1
+        if (remaining > 0 || !foldsAway(sessionId)) kept.add(sessionId)
+        if (remaining > 0) remaining -= 1
       }
       return kept
     }
@@ -4405,12 +4449,46 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
     }
 
     /**
+     * Group logo with a filled top layer when that group owns executions.
+     * The path geometry matches the shipped layers glyph; only its first
+     * (top) path changes, leaving the lower layers and the icon footprint
+     * untouched. Groups without executions return the shipped icon itself,
+     * retaining its symbol sprite and non-scaling stroke exactly.
+     */
+    function GroupLogo({ size = 16, hasExecution = false }) {
+      if (!hasExecution) return h(IconLayersOutlineRegular, { size })
+      const paths = [
+        'M8.481371 2.304371 a1.159971 1.159971 0 0 0-.962742 0 L2.547971 4.566371 a.580029 .580029 0 0 0 0 1.0614 l4.9764 2.267829 a1.159971 1.159971 0 0 0 .962829 0 l4.9764-2.262 a.580029 .580029 0 0 0 0-1.0614Z',
+        'M2.199971 8 a.580029 .580029 0 0 0 .336429 .527829 l4.987971 2.267742 a1.159971 1.159971 0 0 0 .957 0 l4.9764-2.262 A.580029 .580029 0 0 0 13.800029 8',
+        'M2.199971 10.899971 a.580029 .580029 0 0 0 .336429 .527829 l4.987971 2.267829 a1.159971 1.159971 0 0 0 .957 0 l4.9764-2.262 A.580029 .580029 0 0 0 13.800029 10.899971',
+      ]
+      return h('svg', {
+        width: size,
+        height: size,
+        viewBox: '0 0 16 16',
+        fill: 'none',
+        stroke: 'currentColor',
+        strokeWidth: 1,
+        strokeLinecap: 'round',
+        strokeLinejoin: 'round',
+        'aria-hidden': 'true',
+        'data-executions': 'true',
+      }, paths.map((d, index) => h('path', {
+        key: index,
+        d,
+        fill: index === 0 ? 'currentColor' : 'none',
+        vectorEffect: 'non-scaling-stroke',
+      })))
+    }
+
+    /**
      * One group row inside a Workspace section: folder glyph, name, and its
      * actions. Expanding toggles the group's persisted flag. While any
      * unread Session in the group's subtree is hidden behind its fold, the
      * layer logo carries the subtree's strongest badge at its top-right. When
-     * the group owns executions, the hover strip ends with a right-aligned
-     * execution marker; a single click opens the group's executions submenu.
+     * the group owns executions, the logo's top layer is solid and the hover
+     * strip carries an execution marker; a single click opens the group's
+     * executions submenu.
      */
     function TopicGroupRow({
       group, expanded, containsCurrent, indicator, dropActive, dropPosition, dragging,
@@ -4428,6 +4506,7 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
         ? useOpener(opener => opener === executionsMenuOpener)
         : undefined
       const pinned = menuOpen === true || execMenuOpen === true
+      const hasExecution = executions !== undefined && executions.length > 0
       const menuTarget = {
         kind: 'workspace-magic.group',
         value: { groupId: group.id, workspaceId: group.workspaceId },
@@ -4521,20 +4600,30 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
         // Same cells as the Workspace row: a 16px icon slot that swaps to
         // the expand triangle on hover (one icon at a time, so the name
         // never shifts), then the name. The status badge rides inside the
-        // icon slot so it shares the logo's hover swap.
+        // icon slot so it shares the logo's hover swap. A compact single arc
+        // communicates a running group without the Session loader's nested
+        // track-and-rotor effect or the solid badge's pale halo.
         h('span', { key: 'icon', className: 'wsm-topicSlot wsm-topicGroupIcon' },
           [
-            h(IconLayersOutlineRegular, { key: 'logo', size: 14 }),
-            indicator !== null
-              ? [
+            h(GroupLogo, {
+              key: 'logo',
+              size: 14,
+              hasExecution,
+            }),
+            hasExecution
+              ? h('span', { key: 'executions-label', className: 'wsm-visuallyHidden' },
+                t('topic.groupHasExecutions'))
+              : null,
+            indicator === null
+              ? null
+              : [
                 h('span', {
-                  key: 'badge', className: 'wsm-topicGroupBadge',
+                  key: 'badge', className: `wsm-topicGroupBadge${indicator === 'running' ? ' wsm-topicGroupSpinner' : ''}`,
                   'data-state': indicator, 'aria-hidden': 'true',
                 }),
                 h('span', { key: 'label', className: 'wsm-visuallyHidden' },
                   t(`topic.group${indicator[0].toUpperCase()}${indicator.slice(1)}`)),
-              ]
-              : null,
+              ],
           ]),
         h('span', {
           key: 'chevron', className: 'wsm-topicChevron',
@@ -5256,16 +5345,14 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
         }
         return ordered
       }
-      /** The two-row minimum belongs to the entire tree, not to each list. */
-      const globalFoldKeep = { remaining: TOPIC_SESSION_FOLD_KEEP }
       /**
        * Render one group's Session list the way the shipped browser folds:
        * a watermark starts at five non-blank rows, rises to cover every
        * attention-bearing (and viewed) row, grows by five on each Show more,
        * and offers "Show less" whenever a visible row is not active.
-        * Inactive folding always leaves at least TOPIC_SESSION_FOLD_KEEP real
-        * rows across the entire topic tree. Active and inactive rows share that
-        * global count; every other active row still survives wherever it is.
+       * Inactive folding is per list — every group's Sessions and every
+       * Workspace's ungrouped Sessions keep at least TOPIC_SESSION_FOLD_KEEP
+       * real rows of their own, active or not, plus every other active row.
        */
       const foldSessions = (sessionIds, key) => {
         const visibleIds = orderTopicSessions(visibleTopicSessionIds(sessionIds), key)
@@ -5282,13 +5369,13 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
         const hasInactive = visibleIds.some(sessionId => !isBlank(sessionId) && foldsAway(sessionId))
         const folded = foldedInactive.has(key)
           || (hasInactive && !manualExpandedInactive.has(key))
-        // Consume the global quota in display order, even for an expanded list:
-        // its visible rows also count toward the tree-wide two-row minimum.
-        const kept = keptFoldedRows(visibleIds, foldsAway, isBlank, globalFoldKeep)
         let rows
         let hidden
         let watermark = baseline
         if (folded) {
+          // This list's own two-row minimum: its first two real rows stay
+          // whatever their state, and every active row survives as well.
+          const kept = keptFoldedRows(visibleIds, foldsAway, isBlank)
           rows = []
           hidden = []
           for (const sessionId of visibleIds) {
@@ -5316,8 +5403,8 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
         if (!showsInactive && hidden.length === 0) return visibleSessions
         // "Show less" is offered whenever an inactive Session is visible: it
         // folds every inactive row, not just the rows above the base watermark.
-        // It is only offered while the list is unfolded. A folded list whose
-        // global keep quota was consumed elsewhere has no inactive row left.
+        // It is only offered while the list is unfolded: a folded list keeps
+        // its own two rows, and those have nothing left to fold.
         // "Show N more sessions" unfolds either the normal overflow or, after
         // "Show less", the inactive rows again; both sit side by side.
         const expanded = !folded && watermark > baseline
@@ -5387,6 +5474,7 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
             onClick: expand,
           }, t('topic.sessions.expand', { n: hidden.length })))
         }
+        if (buttons.length === 0) return visibleSessions
         return [...visibleSessions, h('div', { key: 'overflow', className: 'wsm-topicOverflowActions' }, buttons)]
       }
       const renderSession = (sessionId) => {
@@ -5666,6 +5754,76 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
             if (dock !== null && dock.contains(document.activeElement)) launcherFocus.pending = true
           },
         })
+        /**
+         * Close one Host terminal and restore focus when its visible tab goes
+         * away. Both the tab's own close button and its shared context menu
+         * use this operation, so batch actions retain the ordinary close
+         * semantics (including neighbour selection and error notices).
+         */
+        const closeTerminalTab = async (id) => {
+          const wasActive = terminal.store.getSnapshot().activeId === id
+          const dock = document.querySelector('.wsm-terminalDock')
+          try {
+            await terminal.close(id)
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error)
+            notify(`${t('terminal.closeError')} — ${message}`)
+            return false
+          }
+          if (wasActive && dock?.dataset.open === 'true') {
+            window.requestAnimationFrame(() => {
+              const selected = dock.querySelector('[role="tab"][aria-selected="true"]')
+              const pane = dock.querySelector('.wsm-terminalPane[data-active="true"] textarea')
+              const target = pane ?? selected
+                ?? dock.querySelector('.wsm-terminalNew:not([disabled])')
+                ?? dock.querySelector('.wsm-terminalEmpty button')
+                ?? dock
+              target?.focus?.({ preventScroll: true })
+            })
+          }
+          return true
+        }
+        ctx.effect(() => ctx.contextMenus.register({
+          id: 'workspace-magic.terminal-tab',
+          target: 'workspace-magic.terminal-tab',
+          order: 100,
+          observe: () => [terminal.store, ctx.locale],
+          resolve: ({ id, ids }) => {
+            const state = terminal.store.getSnapshot()
+            const exists = state.tabs.some(tab => tab.id === id)
+            const others = ids.filter(tabId => tabId !== id && state.tabs.some(tab => tab.id === tabId))
+            return [
+              {
+                id: 'close',
+                label: t('terminal.closeTab'),
+                disabled: !exists,
+                run: async () => { await closeTerminalTab(id) },
+              },
+              {
+                id: 'close-others',
+                label: t('terminal.closeOtherTabs'),
+                disabled: !exists || others.length === 0,
+                run: async () => {
+                  // The retained tab may have been in the background: reveal
+                  // it before removing its siblings, exactly like a tab click.
+                  terminal.activate(id)
+                  // A process may take its termination grace period to exit;
+                  // start every close together instead of accumulating one
+                  // such wait per tab.
+                  await Promise.all(others.map(closeTerminalTab))
+                },
+              },
+              {
+                id: 'close-all',
+                label: t('terminal.closeAllTabs'),
+                separatorBefore: true,
+                run: async () => {
+                  await Promise.all(ids.map(closeTerminalTab))
+                },
+              },
+            ]
+          },
+        }), 'workspace-magic: terminal-tab context menu')
         let terminalChunkPromise
         const loadTerminalChunk = () => {
           terminalChunkPromise ??= Promise.resolve()
@@ -5779,7 +5937,10 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
          * "请在 <directory> 路径下开展工作"; with nested groups only the
          * nearest directory down the chain is used. Each stored prompt is kept
          * verbatim, blank levels are skipped, and the remaining pieces are
-         * separated by a single space.
+         * separated by a single space. A fixed label introduces the assembled
+         * group prompt, including the optional directory prompt. The fixed
+         * label follows the user's app language; stored user-authored prompts
+         * and the existing directory wording stay unchanged.
          * @param {object[]} chain - ancestor groups in root-to-group order.
          * @returns {string} the assembled prompt; empty when no level speaks.
          */
@@ -5793,10 +5954,11 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
             }
           }
           const directoryPrompt = nearestDirectory === '' ? '' : `请在 ${nearestDirectory} 路径下开展工作`
-          return [directoryPrompt, ...chain
+          const prompt = [directoryPrompt, ...chain
             .map(entry => (typeof entry.prompt === 'string' ? entry.prompt : ''))]
             .filter(text => text.trim() !== '')
             .join(' ')
+          return prompt === '' ? '' : `${t('prompt.projectPrefix')}${prompt}`
         }
 
         /**
@@ -6781,6 +6943,8 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
               hooks: { terminal: terminal.store },
               terminal,
               loadTerminalChunk,
+              closeTab: closeTerminalTab,
+              currentWorkspacePath: () => currentSessionWorkspacePath(ctx),
               notify,
               launcherFocus,
             }),

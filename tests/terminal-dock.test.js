@@ -37,6 +37,36 @@ test('a manual terminal gets a unique title among the current tabs', () => {
   assert.equal(helpers.terminalTabTitle([], 'Terminal'), 'Terminal')
 })
 
+test('a manual terminal starts in the Workspace of the Session in the main view', () => {
+  const resolve = vm.runInNewContext(`${bundleFunction('currentSessionWorkspacePath')}; currentSessionWorkspacePath`)
+  const sessions = {
+    main: { id: 'main', retainedBy: { mainView: 1 } },
+    child: { id: 'child', origin: 'subagent', parentId: 'main', retainedBy: { mainView: 1 } },
+  }
+  const workspaces = [
+    { workspaceId: 'ws-a', path: '/repo/a', sessionIds: ['other'] },
+    { workspaceId: 'ws-b', path: '/repo/b', sessionIds: ['main'] },
+  ]
+  const ctx = {
+    get: (name) => name === 'sessions'
+      ? { list: { getSnapshot: () => ({ byId: sessions }) } }
+      : name === 'workspaces' ? { list: { getSnapshot: () => ({ items: workspaces }) } } : undefined,
+  }
+  assert.equal(resolve(ctx), '/repo/b', 'the selected Session owns the initial directory')
+
+  // A subagent in the main view resolves to its ordinary parent Session.
+  sessions.main.retainedBy = {}
+  sessions.child.retainedBy = { mainView: 1 }
+  assert.equal(resolve(ctx), '/repo/b')
+
+  sessions.child.parentId = 'missing'
+  assert.equal(resolve(ctx), undefined, 'an unresolved Session keeps the Host fallback')
+  assert.match(client, /await terminal\.create\(\{\s*title: terminalTabTitle\(state\.tabs, t\('terminal\.defaultTitle'\)\),[\s\S]*?cwd: props\.currentWorkspacePath\(\),/,
+    'the create button reads the current Workspace at click time')
+  assert.match(client, /currentWorkspacePath: \(\) => currentSessionWorkspacePath\(ctx\)/,
+    'the root-scoped dock uses the live Session and Workspace controllers')
+})
+
 test('the foreground execution path creates a Host terminal tab instead of a sidebar terminal', () => {
   assert.doesNotMatch(client, /terminalCapabilities|runInTerminal\(/, 'the old sidebar terminal path is gone')
   assert.doesNotMatch(client, /sidebarRight\.openTab\(['"]terminal['"]\)/, 'no right-sidebar terminal tab is opened')
@@ -77,8 +107,8 @@ test('both terminal surfaces are root-scoped: the launcher in shell.overlay, the
   assert.match(client, /ctx\.slots\.inject\('shell\.bottom', function\* \(\) \{\s*yield ctx\.slots\.register\(\{\s*name: 'shell\.bottom',\s*locale: NS,/,
     'the dock is the frame-wide bottom panel: the single root-scoped shell.bottom seat, with no list id or order')
   assert.doesNotMatch(client, /conversation\.input\.dock|conversation\.composer\.dock/, 'the dock no longer sits in the composer stack')
-  assert.match(client, /hooks: \{ terminal: terminal\.store \},\s*terminal,\s*loadTerminalChunk,\s*notify,\s*launcherFocus,/,
-    'the dock receives the terminal store, the chunk loader, and the focus hand-off')
+  assert.match(client, /hooks: \{ terminal: terminal\.store \},\s*terminal,\s*loadTerminalChunk,\s*closeTab: closeTerminalTab,\s*currentWorkspacePath: \(\) => currentSessionWorkspacePath\(ctx\),\s*notify,\s*launcherFocus,/,
+    'the dock receives the terminal store, the current Workspace resolver, and the focus hand-off')
   assert.match(client, /require\.async\('\.\/client\.terminal\.js'\)/, 'xterm stays in the lazy package chunk')
   assert.match(client, /const Portal = getPortal\(\)/, 'the layer uses the slot-provided document portal')
   assert.match(client, /return Portal === null \? launcher : h\(Portal, null, launcher\)/,
@@ -300,6 +330,30 @@ test('tabs expose their state and are linked to their panes; the launcher shows 
   assert.match(client, /reconnecting\.includes\(activeTab\.id\)\) status = t\('terminal\.reconnecting'\)/,
     'a stalled read is reported in the status line')
   assert.match(client, /if \(creatingRef\.current\) return/, 'a create in flight ignores further clicks')
+})
+
+test('double-clicking unused tab-strip space creates a terminal without hijacking tab controls', () => {
+  assert.match(client, /const onTabStripDoubleClick = \(event\) => \{\s*if \(event\.target !== event\.currentTarget \|\| chunk === null \|\| creatingRef\.current\) return\s*event\.preventDefault\(\)\s*event\.stopPropagation\(\)\s*void createTab\(\)/,
+    'only the tab strip itself creates, while loading or another create suppresses the gesture')
+  assert.match(client, /className: 'wsm-terminalTabs',[\s\S]*?role: 'tablist',[\s\S]*?onDoubleClick: onTabStripDoubleClick,/,
+    'the blank flex space beside the tabs handles a double-click')
+})
+
+test('terminal tabs expose close, close-others and close-all through the shared context menu', () => {
+  assert.match(client, /kind: 'workspace-magic\.terminal-tab',\s*\n\s*value: \{ id: tab\.id, ids: terminal\.store\.getSnapshot\(\)\.tabs\.map\(entry => entry\.id\) \},/,
+    'the menu captures the clicked tab and its sibling ids when it opens')
+  assert.match(client, /target: 'workspace-magic\.terminal-tab',[\s\S]*?observe: \(\) => \[terminal\.store, ctx\.locale\]/,
+    'the menu follows tab closures while it is open')
+  assert.match(client, /id: 'close',[\s\S]*?label: t\('terminal\.closeTab'\),[\s\S]*?run: async \(\) => \{ await closeTerminalTab\(id\) \}/,
+    'the clicked tab can be closed directly')
+  assert.match(client, /id: 'close-others',[\s\S]*?label: t\('terminal\.closeOtherTabs'\),[\s\S]*?disabled: !exists \|\| others\.length === 0,[\s\S]*?run: async \(\) => \{[\s\S]*?terminal\.activate\(id\)/,
+    'close others reveals and retains the clicked tab, including a background tab')
+  assert.match(client, /await Promise\.all\(others\.map\(closeTerminalTab\)\)/,
+    'close others skips the clicked id and does not serialize slow process exits')
+  assert.match(client, /id: 'close-all',[\s\S]*?label: t\('terminal\.closeAllTabs'\),[\s\S]*?await Promise\.all\(ids\.map\(closeTerminalTab\)\)/,
+    'close all starts every terminal close without waiting for its predecessor')
+  assert.match(client, /onClick: \(\) => \{ terminal\.activate\(tab\.id\) \},\s*\.\.\.getTriggerProps\(\(\) => \(\{[\s\S]*?onKeyDown: event => \{ onTabKeyDown\(event, index\) \}/,
+    'the tab label supports right-click and Shift+F10 without losing arrow navigation')
 })
 
 test('the generated chunk registers itself and exports the xterm renderer', () => {
@@ -634,6 +688,30 @@ test('closing a tab terminates its Host terminal and selects a neighbour', async
   source.dispose()
 })
 
+test('close-others retains the clicked tab and close-all terminates every captured terminal', async () => {
+  let closed = []
+  const { source, calls } = terminalSourceHarness(async (op, payload) => {
+    if (op === 'terminal.list') return ['a', 'b', 'c'].filter(id => !closed.includes(id)).map(infoOf)
+    if (op === 'terminal.close') { closed.push(payload.id); return { closed: true } }
+    throw new Error(`unexpected ${op}`)
+  })
+  source.open()
+  await tick()
+  source.activate('b')
+  const ids = source.store.getSnapshot().tabs.map(tab => tab.id)
+  source.activate('a')
+  for (const id of ids) if (id !== 'a') await source.close(id)
+  assert.deepEqual(Array.from(source.store.getSnapshot().tabs, tab => tab.id), ['a'], 'only the clicked tab remains')
+  assert.equal(source.store.getSnapshot().activeId, 'a')
+  assert.deepEqual(closed, ['b', 'c'], 'every other terminal is closed exactly once')
+
+  await source.close('a')
+  assert.equal(source.store.getSnapshot().tabs.length, 0)
+  assert.equal(source.store.getSnapshot().open, false)
+  assert.deepEqual(calls.filter(call => call.op === 'terminal.close').map(call => call.payload.id), ['b', 'c', 'a'])
+  source.dispose()
+})
+
 test('the dock hides when its last tab disappears through sync, but an explicit empty open stays open', async () => {
   let listed = [infoOf('only')]
   const { source, autoMinimized } = terminalSourceHarness(async (op) => {
@@ -666,7 +744,7 @@ test('closing the final focused tab hands focus to the launcher rather than the 
     'every automatic hide goes through the same focus hand-off')
   assert.match(client, /const terminal = createTerminalSource\(\{\s*onAutoMinimize: \(\) => \{\s*const dock = document\.querySelector\('\.wsm-terminalDock'\)\s*if \(dock !== null && dock\.contains\(document\.activeElement\)\) launcherFocus\.pending = true/,
     'the live view hands focus back only when the dock actually owned it')
-  const closeTab = client.match(/const closeTab = async \(id\) => \{([\s\S]*?)\n      \}/)
+  const closeTab = client.match(/const closeTerminalTab = async \(id\) => \{([\s\S]*?)\n        \}/)
   assert.ok(closeTab, 'the tab close handler is present')
   assert.doesNotMatch(closeTab[1], /hidesDock|launcherFocus\.pending = true/,
     'a late close response cannot steal focus using a stale pre-request snapshot')
@@ -999,6 +1077,7 @@ test('the launcher hides while the search field is expanded or the label leaves 
 test('the whole browser module applies and registers both terminal surfaces without a DOM', async () => {
   let entry
   const registered = []
+  const registeredMenus = []
   const injected = []
   const stub = () => null
   const react = {
@@ -1026,14 +1105,20 @@ test('the whole browser module applies and registers both terminal surfaces with
     on: () => () => {},
     get: () => undefined,
     locale: { register: () => () => {}, bind: () => (key) => key },
-    contextMenus: { register: () => () => {}, opener, open: stub, close: stub },
+    contextMenus: { register: (menu) => { registeredMenus.push(menu); return () => {} }, opener, open: stub, close: stub, getTriggerProps: stub },
     slots: {
       inject: (name, generate) => {
         injected.push(name)
         for (const dispose of generate()) assert.equal(typeof dispose, 'function', `${name} yields disposers`)
       },
       register: (options, Component) => {
-        registered.push({ ...options, Component })
+        registered.push({
+          ...options,
+          Component,
+          // The host adds every global standard prop to a slot's own inject
+          // result; the menu bindings are one of those global props.
+          inject: () => ({ useContextMenu: () => ctx.contextMenus, ...options.inject?.() }),
+        })
         return () => {}
       },
     },
@@ -1043,13 +1128,33 @@ test('the whole browser module applies and registers both terminal surfaces with
     head: { appendChild: stub },
     createElement: style,
     getElementById: () => null,
+    querySelector: () => null,
     body: { style: {} },
   }
+  const terminals = new Map()
+  const pendingCloses = new Map()
+  const terminalInfo = (id) => ({
+    id, title: id, cwd: '/tmp', state: 'running', cols: 80, rows: 24, pid: 1,
+    createdAt: 1, endedAt: null, exitCode: null, signal: null, closed: false,
+  })
+  const response = (value) => ({ status: 200, ok: true, json: async () => ({ ok: true, value }) })
   vm.runInNewContext(client, {
     window: { __ModuleLoader__: { load(value) { entry = value } } },
     document,
     localStorage: { getItem: () => null, setItem: stub },
-    fetch: async () => ({ status: 500, ok: false, json: async () => ({ ok: false, code: 'stub' }) }),
+    fetch: async (_input, init) => {
+      const request = JSON.parse(init.body)
+      if (request.op === 'terminal.list') return response([...terminals.keys()].map(terminalInfo))
+      if (request.op === 'terminal.close') {
+        return new Promise(resolve => {
+          pendingCloses.set(request.id, () => {
+            terminals.delete(request.id)
+            resolve(response({ closed: true }))
+          })
+        })
+      }
+      return { status: 500, ok: false, json: async () => ({ ok: false, code: 'stub' }) }
+    },
     URL, setTimeout, clearTimeout, console, Promise, Error, Element: class {}, Symbol,
   }, { filename: 'client.js' })
   assert.equal(entry?.id, 'dsh-workspace-magic', 'the module registers under its package id')
@@ -1075,4 +1180,41 @@ test('the whole browser module applies and registers both terminal surfaces with
   assert.equal(typeof dockProps.loadTerminalChunk, 'function')
   assert.equal(typeof dockProps.hooks.terminal.getSnapshot, 'function', 'the store backs the useTerminal hook')
   assert.equal(dockProps.hooks.terminal.getSnapshot().open, false, 'the dock starts minimized')
+  const menu = registeredMenus.find(item => item.target === 'workspace-magic.terminal-tab')
+  assert.ok(menu, 'the terminal-tab target has its own shared-menu contribution')
+  assert.equal(typeof dockProps.useContextMenu, 'function', 'the dock receives the shared pointer and keyboard trigger bindings')
+  assert.deepEqual(Array.from(menu.resolve({ id: 'a', ids: ['a'] }), row => [row.id, row.disabled]),
+    [['close', true], ['close-others', true], ['close-all', undefined]],
+    'a tab that has already vanished cannot be closed again')
+
+  for (const id of ['a', 'b', 'c']) terminals.set(id, terminalInfo(id))
+  dockProps.terminal.open()
+  await tick()
+  assert.equal(dockProps.terminal.store.getSnapshot().tabs.length, 3)
+
+  // The first PTY deliberately does not exit. The other two close requests
+  // must nevertheless have started before it settles.
+  const closeOthers = menu.resolve({ id: 'a', ids: ['a', 'b', 'c'] }).find(row => row.id === 'close-others')
+  const closingOthers = closeOthers.run()
+  await tick()
+  assert.deepEqual([...pendingCloses.keys()].sort(), ['b', 'c'],
+    'close others dispatches both siblings concurrently and keeps the clicked tab')
+  assert.deepEqual(Array.from(dockProps.terminal.store.getSnapshot().tabs, tab => tab.id), ['a', 'b', 'c'],
+    'a still-running process has not yet been removed from the tab bar')
+  for (const finish of pendingCloses.values()) finish()
+  await closingOthers
+  await tick()
+  assert.deepEqual(Array.from(dockProps.terminal.store.getSnapshot().tabs, tab => tab.id), ['a'])
+  assert.equal(dockProps.terminal.store.getSnapshot().activeId, 'a')
+  pendingCloses.clear()
+
+  const closeAll = menu.resolve({ id: 'a', ids: ['a'] }).find(row => row.id === 'close-all')
+  const closingAll = closeAll.run()
+  await tick()
+  assert.deepEqual([...pendingCloses.keys()], ['a'], 'close all also starts without a predecessor wait')
+  for (const finish of pendingCloses.values()) finish()
+  await closingAll
+  assert.equal(dockProps.terminal.store.getSnapshot().tabs.length, 0)
+  assert.equal(dockProps.terminal.store.getSnapshot().open, false)
+  dockProps.terminal.dispose()
 })

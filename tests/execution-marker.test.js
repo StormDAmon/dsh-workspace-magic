@@ -67,6 +67,54 @@ test('a row without executions owes no marker, a row with one does', () => {
   assert.equal(owed('ws-c', undefined), false, 'an empty Workspace carries none')
 })
 
+test('a group logo fills only its top layer when its own scope owns executions', () => {
+  const source = bundleFunction('GroupLogo')
+  const NativeIcon = () => null
+  const h = (type, props, children) => ({ type, props, children })
+  const render = (hasExecution) => vm.runInNewContext(`(${source})`, {
+    h, IconLayersOutlineRegular: NativeIcon,
+  })({ size: 14, hasExecution })
+  const plain = render(false)
+  const configured = render(true)
+  assert.equal(plain.type, NativeIcon, 'an unconfigured group keeps the shipped icon itself')
+  assert.equal(plain.props.size, 14)
+  assert.equal(plain.children, undefined)
+  assert.equal(configured.props['data-executions'], 'true')
+  assert.equal(configured.props.width, 14)
+  assert.equal(configured.props.height, 14)
+  assert.deepEqual(Array.from(configured.children, path => path.props.fill), ['currentColor', 'none', 'none'])
+  assert.deepEqual(
+    Array.from(configured.children, path => path.props.vectorEffect),
+    ['non-scaling-stroke', 'non-scaling-stroke', 'non-scaling-stroke'],
+    'the configured logo preserves the native stroke at every size',
+  )
+  assert.match(client, /const hasExecution = executions !== undefined && executions\.length > 0/,
+    'the group computes its own execution state once')
+  assert.match(client, /h\(GroupLogo, \{\s*key: 'logo',\s*size: 14,\s*hasExecution,/,
+    'each group logo reads the same own-scope execution list as its marker')
+  assert.match(client, /executions: executionsOf\(groupsState, group\.workspaceId, group\.id\)/,
+    'a child group\'s execution never fills its parent\'s logo')
+  assert.match(client, /key: 'executions-label', className: 'wsm-visuallyHidden'[\s\S]{0,100}t\('topic\.groupHasExecutions'\)/,
+    'the visual execution state also has an accessible text label')
+  assert.equal((client.match(/'topic\.groupHasExecutions': '/g) ?? []).length, 2,
+    'the execution state label is localized in both languages')
+})
+
+test('a parent with executions only in its child keeps the native outline logo', () => {
+  const childOnly = { executions: [{ id: 'child', workspaceId: 'ws-a', groupId: 'leaf' }] }
+  assert.deepEqual(scope.executionsOf(childOnly, 'ws-a', 'root'), [])
+  assert.equal(scope.hasExecutions(childOnly, 'ws-a', 'root'), false)
+  assert.equal(scope.hasExecutions(childOnly, 'ws-a', 'leaf'), true)
+  const NativeIcon = () => null
+  const h = (type, props, children) => ({ type, props, children })
+  const GroupLogo = vm.runInNewContext(`(${bundleFunction('GroupLogo')})`, {
+    h, IconLayersOutlineRegular: NativeIcon,
+  })
+  const parentLogo = GroupLogo({ size: 14, hasExecution: scope.hasExecutions(childOnly, 'ws-a', 'root') })
+  assert.equal(parentLogo.type, NativeIcon)
+  assert.equal(parentLogo.children, undefined)
+})
+
 test('the browser bundle wires the marker into both rows inside the hover strip, before New Session', () => {
   // Both rows receive the scoped list, their own submenu opener and the toggle.
   assert.match(client, /executions: executionsOf\(groupsState, group\.workspaceId, group\.id\)/,

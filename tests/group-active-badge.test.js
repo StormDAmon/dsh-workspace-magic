@@ -120,7 +120,10 @@ test('the browser bundle wires the badge to the row and decorates the logo slot'
     'renderGroup aggregates only unread statuses, never the activity set')
   assert.match(client, /h\(TopicGroupRow, \{\s*key: 'head', group, expanded,[\s\S]{0,200}\bindicator,/,
     'TopicGroupRow receives the aggregated indicator')
-  assert.match(client, /className: 'wsm-topicSlot wsm-topicGroupIcon' \},\s*\[[\s\S]{0,260}className: 'wsm-topicGroupBadge'/,
+  // Both the running arc and filled status dots sit inside the icon slot.
+  const iconSlot = client.match(/h\('span', \{ key: 'icon', className: 'wsm-topicSlot wsm-topicGroupIcon' \},\s*\[[\s\S]*?\n\s*\]\),/)
+  assert.ok(iconSlot, 'the group icon slot is available')
+  assert.match(iconSlot[0], /className: `wsm-topicGroupBadge\$\{indicator === 'running' \? ' wsm-topicGroupSpinner' : ''\}`/,
     'the badge is rendered inside the icon slot so it shares the hover swap')
   assert.match(client, /\.wsm-topicGroupIcon\{position:relative\}/,
     'the icon slot is the badge\'s containing block')
@@ -130,8 +133,34 @@ test('the browser bundle wires the badge to the row and decorates the logo slot'
     'error paints with the shared warning (yellow) token')
   assert.match(client, /\.wsm-topicGroupBadge\[data-state='critical'\]\{[^}]*var\(--dsw-alias-state-error-primary\)/,
     'critical paints with the shared error (red) token')
-  for (const key of ['groupUnread', 'groupFailed', 'groupCritical']) {
+  for (const key of ['groupUnread', 'groupFailed', 'groupCritical', 'groupRunning']) {
     assert.equal((client.match(new RegExp(`'topic\\.${key}': '`, 'g')) ?? []).length, 2,
       `both dictionaries name ${key}`)
   }
+})
+
+test('a folded running group wears a single arc without a pale halo or nested inner animation', () => {
+  // `running` is a real aggregated indicator (lowest priority), so the row
+  // must draw something for it. Before this it rendered the plain badge with
+  // data-state="running": no fill rule exists for that state, so the badge
+  // showed only its bg-base halo — a white, static circle on the logo.
+  assert.match(client, /^    const TOPIC_INDICATOR_PRIORITY = \{ running: 1, /m,
+    'running is the weakest aggregated indicator')
+  assert.match(client, /className: `wsm-topicGroupBadge\$\{indicator === 'running' \? ' wsm-topicGroupSpinner' : ''\}`,\s*'data-state': indicator, 'aria-hidden': 'true'/,
+    'the running badge uses the compact spinner variant and keeps its accessible state')
+  assert.match(client,
+    /\.wsm-topicGroupBadge\.wsm-topicGroupSpinner\{[^}]*position:absolute;top:-4px;right:-4px[^}]*width:10px;height:10px[^}]*border-top-color:var\(--dsw-alias-label-tertiary\);border-right-color:var\(--dsw-alias-label-tertiary\)[^}]*box-shadow:none;animation:wsm-topic-group-spin 1\.2s linear infinite\}/,
+    'a compact single arc replaces the nested track and rotor and paints no halo')
+  assert.match(client, /@keyframes wsm-topic-group-spin\{to\{transform:rotate\(360deg\)\}\}/,
+    'the complete arc turns around its own centre')
+  assert.match(client, /@media \(prefers-reduced-motion:reduce\)\{\.wsm-topicGroupBadge\.wsm-topicGroupSpinner\{animation:none\}\}/,
+    'reduced-motion preferences suspend the group animation')
+  assert.match(client,
+    /h\(StateDot, \{ key: 'dot', state: status\.state \}\)/,
+    'the Session rows keep the shipped ongoing StateDot animation unchanged')
+  // The group glyph is decorative and aria-hidden just like the solid dots;
+  // the localized hidden label carries the meaning for assistive technology.
+  assert.match(client,
+    /indicator === null\s*\?\s*null\s*:\s*\[[\s\S]{0,900}t\(`topic\.group\$\{indicator\[0\]\.toUpperCase\(\)\}\$\{indicator\.slice\(1\)\}`\)/,
+    'every indicator, running included, still gets its hidden localized label')
 })
