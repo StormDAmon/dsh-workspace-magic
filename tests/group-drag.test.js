@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import vm from 'node:vm'
 import { apply } from '../src/index.js'
+import { ProjectStore } from '../src/store.js'
 
 // Group rows are draggable in the Magic groups view: dropping onto another
 // group's top/bottom edge reorders siblings, dropping into its middle nests
@@ -144,8 +145,8 @@ test('a reorder inside one Workspace survives turning project persistence on', a
     const on = await post(host.route(), { op: 'setPersistence', workspaceId: 'ws-a', path: m.projectA, enabled: true })
     assert.equal(on.body.ok, true)
     assert.deepEqual(on.body.value.groups.map(entry => entry.id), ['b', 'a', 'x'])
-    assert.deepEqual(m.readLocal().groups.map(entry => entry.id), ['x'])
-    const project = JSON.parse(readFileSync(join(m.projectA, '.dsh', 'dsh-workspace-magic', 'groups.json'), 'utf8'))
+    assert.deepEqual(m.readLocal().groups.map(entry => entry.id), ['b', 'a', 'x'])
+    const project = await new ProjectStore(m.projectA).read()
     assert.deepEqual(project.groups.map(entry => entry.id), ['b', 'a'])
   } finally {
     m.restore()

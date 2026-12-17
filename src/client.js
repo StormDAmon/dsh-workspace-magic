@@ -13,8 +13,13 @@
  *   shipped right-click menus stay exactly as shipped. Menus are data-driven
  *   contributions, so they render inside the shipped popup.
  * - **`shell.overlay`**: the shared dialog surface hosts the group create
- *   dialog, the notice toast, and the
- *   topic-list host.
+ *   dialog, the notice toast, the topic-list host, and the terminal launcher
+ *   (pinned beside the Workspace search button).
+ * - **`shell.bottom`**: the terminal dock — the application-wide, full-width
+ *   bottom panel below all three columns, whose tabs each address one Host
+ *   terminal (xterm is a lazy package chunk). Root-scoped and global: it
+ *   needs no Session, survives Session switches, and everything above it
+ *   stays usable while it is open.
  * - **Topic workspace row**: inside the topic view the Workspace header row
  *   is rebuilt on the shipped row affordances — the folder-to-triangle hover
  *   swap, a hover-revealed New Session button with its shortcut hint, the
@@ -49,9 +54,11 @@
  * leaf group.
  *
  * Storage and Host transport are unchanged: groups live in
- * `$DSH_HOME/workspace-magic/groups.json` behind the owner-only
- * `/api/workspace-magic` Fetch route. Unloading the plugin withdraws the menu
- * rows, dialogs, and the topic host; the shipped browser returns.
+ * `$DSH_HOME/workspace-magic/groups.json` — or, for a project-backed
+ * Workspace, in `.dsh/dsh-workspace-magic/` as one file per record — behind
+ * the owner-only `/api/workspace-magic` Fetch route. Unloading the plugin
+ * withdraws the menu rows, dialogs, and the topic host; the shipped browser
+ * returns.
  */
 
 window.__ModuleLoader__.load({
@@ -59,7 +66,7 @@ window.__ModuleLoader__.load({
   factory: (require) => {
     const React = require('react')
     const {
-      useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore,
+      useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore,
     } = React
     const h = React.createElement
     const primitives = require('@deepseek-ai/dsh-client-ui-primitives')
@@ -81,6 +88,7 @@ window.__ModuleLoader__.load({
       IconPinOutlineRegular,
       IconPlayOutlineRegular, IconSettingsOutlineRegular,
       IconPlusOutlineRegular, IconTriangleRightFillRegular,
+      IconTerminalOutlineRegular,
       IconTrashOutlineRegular,
       Modal, StateDot, Toast, Tooltip, relativeTime,
     } = primitives
@@ -113,11 +121,7 @@ window.__ModuleLoader__.load({
     const SESSION_GROUP_DRAG_TYPE = 'application/x-dsh-workspace-magic-session'
     /** Drag data type for a group row dragged to reorder or re-nest inside the topic view. */
     const GROUP_DRAG_TYPE = 'application/x-dsh-workspace-magic-group'
-    /**
-     * Action id of the Workspace menu's project-persistence row. The wrapped
-     * Menu matches on it to draw the row's checked state, so it must stay
-     * in step with the row registered under `workspace-magic.groups`.
-     */
+    /** Action id of the Workspace menu's project-persistence row. */
     const PERSIST_ROW_ID = 'persist-project'
     /** How many times a 404 is retried before it means "no group endpoint". */
     const ROUTE_RETRIES = 4
@@ -127,16 +131,14 @@ window.__ModuleLoader__.load({
     const TOPIC_SESSION_WATERMARK_BASE = 5
     /** Extra Session rows each "Show more" reveals. */
     const TOPIC_SESSION_WATERMARK_STEP = 5
-    /**
-     * Inactive Session rows a folded list still shows. Folding hides every
-     * inactive row only while active rows remain; a list with no active
-     * Session keeps this many most recent rows so it never folds to nothing.
-     */
+    /** Minimum Session rows kept outside inactive folding across the whole topic tree. */
     const TOPIC_SESSION_FOLD_KEEP = 2
-    /** A Session whose content was updated this recently always counts as active. */
+    /** A Session updated this recently stays visible through the inactive-row fold. */
     const ACTIVITY_WINDOW_MS = 5 * 60_000
     /** How often the view re-checks that activity window and auto-folds inactive rows. */
     const AUTO_FOLD_SCAN_MS = 20_000
+    /** How often the view asks the Host for the latest committed event time of each Session. */
+    const SESSION_ACTIVITY_POLL_MS = 5_000
     /** After a Workspace row is clicked, keep the Session order fixed for this long. */
     const WORKSPACE_CLICK_SORT_HOLD_MS = 30_000
 
@@ -166,15 +168,17 @@ window.__ModuleLoader__.load({
       'exec.insertFile.confirm': '确定',
       'exec.insertFile.hint': '点击文件选择它，或进入文件夹后点「确定」插入该文件夹路径。',
       'exec.insertFile.selected': '已选择：{path}',
+      'exec.insertFile.selectedPrefix': '已选择：',
       'exec.insertFile.showHidden': '显示隐藏文件',
       'exec.insertFile.empty': '这个文件夹里没有可插入的文件',
       'exec.insertFile.pathEditTitle': '点击编辑完整路径',
       'exec.insertFile.pathInputAria': '完整路径',
       'exec.insertFile.pathGo': '前往',
       'exec.mode': '运行方式',
-      'exec.mode.terminal': '侧边栏终端运行',
+      'exec.mode.terminal': '前台运行',
       'exec.mode.background': '后台运行',
-      'exec.mode.backgroundHint': '后台运行会在服务器上启动进程；运行完成时会弹出一条悬浮通知。',
+      'exec.mode.backgroundHint': '后台运行同样会在页面底部的终端面板里新开一个分页执行指令，但不展开面板；结束时会弹出一条悬浮通知。',
+      'exec.mode.foregroundHint': '前台运行会在页面底部的终端面板里新开一个分页执行指令，并展开该面板。',
       'exec.create.title': '新增执行',
       'exec.edit.title': '修改执行',
       'exec.manage.title': '管理执行',
@@ -189,34 +193,68 @@ window.__ModuleLoader__.load({
       'exec.created': '已新增执行「{name}」',
       'exec.edited': '已保存执行「{name}」',
       'exec.deleted': '已删除执行「{name}」',
-      'exec.started': '已在侧边栏终端运行「{name}」',
-      'exec.running': '后台执行「{name}」已开始运行',
+      'exec.started': '已在前台运行「{name}」',
+      'exec.startedBackground': '已在后台运行「{name}」，分页在终端面板里',
       'exec.done.ok': '后台执行「{name}」已完成',
       'exec.done.failedCode': '后台执行「{name}」失败（退出码 {code}）',
       'exec.done.failedSignal': '后台执行「{name}」失败（信号 {signal}）',
+      'exec.done.cancelled': '后台执行「{name}」已随分页关闭而终止',
       'exec.done.failed': '后台执行「{name}」失败{detail}',
       'exec.error': '执行失败',
       'exec.error.browse': '选择目录失败',
-      'exec.error.noSession': '请先打开一个会话，再在侧边栏终端运行',
-      'exec.error.noTerminal': '当前环境没有可用的侧边栏终端',
-      'exec.error.terminalTab': '未能打开侧边栏终端',
-      'exec.error.terminalTimeout': '侧边栏终端启动超时，请重试',
+      'exec.error.noTerminal': '当前环境没有可用的终端',
       'exec.browse.title': '选择运行目录',
       'exec.browse.up': '上一级',
       'exec.browse.pick': '选择当前目录',
       'exec.browse.loading': '正在读取目录…',
       'exec.browse.empty': '这个目录下没有子目录',
       'exec.browse.error': '读取目录失败：{message}',
+      'terminal.open': '打开终端面板',
+      'terminal.openCount': '打开终端面板（{count} 个分页有未读更新）',
+      'terminal.title': '终端',
+      'terminal.defaultTitle': '终端',
+      'terminal.new': '新建终端',
+      'terminal.newTab': '新建分页',
+      'terminal.minimize': '隐藏',
+      'terminal.resize': '调整终端面板高度',
+      'terminal.resizeHint': '拖动调整高度；聚焦后可用 ↑ ↓ 调整，Home / End 到最小 / 最大',
+      'terminal.resizeValue': '高度 {height} 像素',
+      'terminal.closeTab': '关闭分页',
+      'terminal.closeTabNamed': '关闭分页：{name}',
+      'terminal.tabs': '终端分页',
+      'terminal.empty': '还没有终端',
+      'terminal.emptyHint': '点击下面的按钮新建一个终端。',
+      'terminal.loading': '正在加载终端…',
+      'terminal.loadingError': '终端组件加载失败',
+      'terminal.retry': '重试',
+      'terminal.starting': '正在启动…',
+      'terminal.exited': '已结束（退出码 {code}）',
+      'terminal.exitedSignal': '已结束（信号 {signal}）',
+      'terminal.failed': '启动失败',
+      'terminal.unavailable': '当前环境没有可用的终端',
+      'terminal.openError': '打开终端失败',
+      'terminal.limit': '最多只能同时打开 24 个终端',
+      'terminal.closeError': '关闭终端失败',
+      'terminal.writeError': '向终端写入失败',
+      'terminal.tabNotFound': '终端已不存在',
+      'terminal.tabRunning': '',
+      'terminal.tabExited': '已结束',
+      'terminal.tabFailed': '启动失败',
+      'terminal.reconnecting': '连接中断，正在重试…',
+      'terminal.truncated': '更早的输出已被截断',
+      'terminal.minimizeShortcut': '隐藏（Ctrl/⌘+Shift+M）',
+      'terminal.tabStateRunning': '运行中',
+      'terminal.tabStateExited': '已结束',
+      'terminal.tabStateFailed': '启动失败',
       'name.label': '分组名称',
       'create.title': '新增分组',
       'create.subgroup.title': '新增分组',
       'create.prompt': '分组提示词',
       'create.prompt.placeholder': '例如：请聚焦在XX模块开展工作。',
-      'create.prompt.saveHint': '留空表示这个分组新建会话时不带前置提示词。提示词不会显示在输入框里，只随会话发给模型。',
       'directory.label': '分组目录',
       'directory.placeholder': '输入目录路径，或点击右侧「浏览」选择',
       'directory.browse': '浏览',
-      'directory.hint': '可留空。设置后，在这个分组新建会话时会自动加上固定前置提示词「请在 目录 路径下开展工作」；上级分组也设置了目录时只取最近的一个。',
+      'directory.hint': '如果分组刚好能匹配目录，请进行设置，有助于AI对工作内容的理解',
       'directory.browse.title': '选择分组目录',
       'prompt.view': '前置提示词',
       'prompt.view.tooltip': '查看本会话已生效的分组提示词（只读）',
@@ -252,11 +290,13 @@ window.__ModuleLoader__.load({
       'view.topic': '神奇分组',
       'order.active': '活动置顶',
       'topic.groupNew': '在「{name}」里新建会话',
-      'topic.groupActive': '已折叠，内有活动会话',
+      'topic.groupUnread': '已折叠，内有未读新事件',
+      'topic.groupFailed': '已折叠，内有报错',
+      'topic.groupCritical': '已折叠，内有严重异常',
       'topic.status.running': '运行中',
       'topic.status.unread': '未读',
-      'topic.status.failed': '失败',
-      'topic.status.pending': '等待确认',
+      'topic.status.failed': '报错',
+      'topic.status.critical': '严重异常',
       'topic.row.archived': '已归档',
       'topic.archivedHint': '已归档会话暂时无法打开，取消归档后才能查看',
       'topic.draft': '未命名',
@@ -280,6 +320,8 @@ window.__ModuleLoader__.load({
       'time.months': '{n}个月',
       'time.years': '{n}年',
       'persist.project': '分组功能工程持久化',
+      'persist.on': '已开启',
+      'persist.off': '未开启',
       'persist.enabled': '已把分组和执行配置转移到工程目录 {directory}',
       'persist.disabled': '已把分组和执行配置移回本机，工程目录里的配置已删除',
       'persist.failed': '切换工程持久化失败',
@@ -312,15 +354,17 @@ window.__ModuleLoader__.load({
       'exec.insertFile.confirm': 'Insert',
       'exec.insertFile.hint': 'Click a file to select it, or open a folder and confirm to insert the folder path.',
       'exec.insertFile.selected': 'Selected: {path}',
+      'exec.insertFile.selectedPrefix': 'Selected:',
       'exec.insertFile.showHidden': 'Show hidden files',
       'exec.insertFile.empty': 'No files or folders to insert here',
       'exec.insertFile.pathEditTitle': 'Click to edit the full path',
       'exec.insertFile.pathInputAria': 'Full path',
       'exec.insertFile.pathGo': 'Go',
       'exec.mode': 'Run mode',
-      'exec.mode.terminal': 'In the sidebar terminal',
+      'exec.mode.terminal': 'In the foreground',
       'exec.mode.background': 'In the background',
-      'exec.mode.backgroundHint': 'Background runs start on the server; a toast notifies you when the run finishes.',
+      'exec.mode.backgroundHint': 'Background runs also open a tab in the terminal panel at the bottom of the window without expanding it; a toast notifies you when the run finishes.',
+      'exec.mode.foregroundHint': 'Foreground runs open a new tab in the terminal panel at the bottom of the window and show it.',
       'exec.create.title': 'New execution',
       'exec.edit.title': 'Edit execution',
       'exec.manage.title': 'Manage executions',
@@ -335,34 +379,68 @@ window.__ModuleLoader__.load({
       'exec.created': 'Execution "{name}" created',
       'exec.edited': 'Execution "{name}" saved',
       'exec.deleted': 'Execution "{name}" deleted',
-      'exec.started': 'Running "{name}" in the sidebar terminal',
-      'exec.running': 'Background execution "{name}" started',
+      'exec.started': 'Running "{name}" in the foreground',
+      'exec.startedBackground': 'Running "{name}" in the background — its tab is in the terminal panel',
       'exec.done.ok': 'Background execution "{name}" finished',
       'exec.done.failedCode': 'Background execution "{name}" failed (exit code {code})',
       'exec.done.failedSignal': 'Background execution "{name}" failed (signal {signal})',
+      'exec.done.cancelled': 'Background execution "{name}" ended with its tab',
       'exec.done.failed': 'Background execution "{name}" failed{detail}',
       'exec.error': 'Execution failed',
       'exec.error.browse': 'Could not choose a directory',
-      'exec.error.noSession': 'Open a session first, then run in the sidebar terminal',
-      'exec.error.noTerminal': 'The sidebar terminal is unavailable in this environment',
-      'exec.error.terminalTab': 'Could not open the sidebar terminal',
-      'exec.error.terminalTimeout': 'The sidebar terminal did not start in time; please retry',
+      'exec.error.noTerminal': 'The terminal is unavailable in this environment',
       'exec.browse.title': 'Choose working directory',
       'exec.browse.up': 'Up one level',
       'exec.browse.pick': 'Use this directory',
       'exec.browse.loading': 'Reading directory…',
       'exec.browse.empty': 'No subdirectories here',
       'exec.browse.error': 'Could not read the directory: {message}',
+      'terminal.open': 'Open the terminal panel',
+      'terminal.openCount': 'Open the terminal panel ({count} tabs with unread updates)',
+      'terminal.title': 'Terminal',
+      'terminal.defaultTitle': 'Terminal',
+      'terminal.new': 'New terminal',
+      'terminal.newTab': 'New tab',
+      'terminal.minimize': 'Hide',
+      'terminal.resize': 'Resize the terminal panel',
+      'terminal.resizeHint': 'Drag to resize; with the handle focused use ↑ ↓, Home / End for smallest / tallest',
+      'terminal.resizeValue': '{height} pixels high',
+      'terminal.closeTab': 'Close tab',
+      'terminal.closeTabNamed': 'Close tab: {name}',
+      'terminal.tabs': 'Terminal tabs',
+      'terminal.empty': 'No terminal open',
+      'terminal.emptyHint': 'Click the button below to start a terminal.',
+      'terminal.loading': 'Loading the terminal…',
+      'terminal.loadingError': 'Could not load the terminal',
+      'terminal.retry': 'Retry',
+      'terminal.starting': 'Starting…',
+      'terminal.exited': 'Exited (exit code {code})',
+      'terminal.exitedSignal': 'Exited (signal {signal})',
+      'terminal.failed': 'Could not start',
+      'terminal.unavailable': 'The terminal is unavailable in this environment',
+      'terminal.openError': 'Could not open the terminal',
+      'terminal.limit': 'At most 24 terminals can be open at once',
+      'terminal.closeError': 'Could not close the terminal',
+      'terminal.writeError': 'Could not write to the terminal',
+      'terminal.tabNotFound': 'This terminal no longer exists',
+      'terminal.tabRunning': '',
+      'terminal.tabExited': 'Exited',
+      'terminal.tabFailed': 'Failed to start',
+      'terminal.reconnecting': 'Connection lost, retrying…',
+      'terminal.truncated': 'Earlier output was truncated',
+      'terminal.minimizeShortcut': 'Hide (Ctrl/⌘+Shift+M)',
+      'terminal.tabStateRunning': 'Running',
+      'terminal.tabStateExited': 'Exited',
+      'terminal.tabStateFailed': 'Failed to start',
       'name.label': 'Group name',
       'create.title': 'New group',
       'create.subgroup.title': 'New subgroup',
       'create.prompt': 'Group prompt',
       'create.prompt.placeholder': 'For example: focus your work on the XX module.',
-      'create.prompt.saveHint': "Leave it empty to start this group's new sessions without a prompt. The prompt never appears in the composer; it is only sent to the model with the session.",
       'directory.label': 'Group directory',
       'directory.placeholder': 'Enter a directory path, or click Browse to choose one',
       'directory.browse': 'Browse',
-      'directory.hint': 'Optional. When set, new sessions in this group get the fixed starter prompt "请在 <directory> 路径下开展工作"; when nested groups also set a directory, only the nearest one is used.',
+      'directory.hint': 'If this group corresponds to a directory, set it here to help the AI understand your work context.',
       'directory.browse.title': 'Choose group directory',
       'prompt.view': 'Starter prompts',
       'prompt.view.tooltip': 'View the group starter prompts in effect for this Session (read-only)',
@@ -398,11 +476,13 @@ window.__ModuleLoader__.load({
       'view.topic': 'Magic groups',
       'order.active': 'Activity first',
       'topic.groupNew': 'New session in "{name}"',
-      'topic.groupActive': 'Folded with an active session inside',
+      'topic.groupUnread': 'Folded with unread new events inside',
+      'topic.groupFailed': 'Folded with an error inside',
+      'topic.groupCritical': 'Folded with a critical error inside',
       'topic.status.running': 'Running',
       'topic.status.unread': 'Unread',
-      'topic.status.failed': 'Failed',
-      'topic.status.pending': 'Waiting for you',
+      'topic.status.failed': 'Error',
+      'topic.status.critical': 'Critical error',
       'topic.row.archived': 'Archived',
       'topic.archivedHint': 'Archived sessions cannot be opened. Unarchive it to view.',
       'topic.draft': 'Untitled',
@@ -426,6 +506,8 @@ window.__ModuleLoader__.load({
       'time.months': '{n}mo',
       'time.years': '{n}y',
       'persist.project': 'Keep groups in this project',
+      'persist.on': 'On',
+      'persist.off': 'Off',
       'persist.enabled': 'Groups and executions now live in {directory}',
       'persist.disabled': 'Groups and executions moved back to this machine and the project copy was deleted',
       'persist.failed': 'Could not switch project persistence',
@@ -434,7 +516,9 @@ window.__ModuleLoader__.load({
 
     /**
      * Plugin stylesheet. Only the dialogs and the topic view need rules;
-     * colors come from the `--dsw-alias-*` theme tokens.
+     * colors come from the `--dsw-alias-*` theme tokens, except the
+     * terminal screens, which keep a fixed black-based palette on purpose
+     * (the dock chrome around them still follows the theme).
      */
     const STYLES = `
 /* The shared dialog card is 380px wide and clips its body, so widen it and
@@ -445,6 +529,10 @@ window.__ModuleLoader__.load({
 .wsm-field{display:flex;flex-direction:column;gap:6px;min-width:0}
 .wsm-fieldLabel{font-size:13px;line-height:20px;font-weight:500;color:var(--dsw-alias-label-primary)}
 .wsm-hint{font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}
+.wsm-persistLabel{display:flex;align-items:center;gap:6px;min-width:0}
+.wsm-persistName{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.wsm-persistState{flex:none;margin-left:auto;font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary)}
+.wsm-persistLabel[data-on='true'] .wsm-persistState{color:var(--dsw-alias-state-success-primary)}
 .wsm-fieldError{font-size:12px;line-height:18px;color:var(--dsw-alias-state-error-primary)}
 .wsm-dangerButton:not(:disabled){color:var(--dsw-alias-state-error-primary)}
 .wsm-input,.wsm-textarea{box-sizing:border-box;width:100%;min-width:0;border:0.5px solid var(--dsw-alias-border-l4);border-radius:var(--dsw-radius-lg);outline:none;background:transparent;color:var(--dsw-alias-label-primary);font:inherit;font-size:14px;line-height:22px}
@@ -467,9 +555,23 @@ window.__ModuleLoader__.load({
 .wsm-insertFile{flex:none;white-space:nowrap}
 .wsm-pathRow{display:flex;align-items:center;gap:8px;min-width:0}
 .wsm-pathInput{flex:1 1 auto;min-width:0;height:36px}
-.wsm-pathButton{flex:1 1 auto;min-width:0;padding:0;border:0;border-radius:var(--dsw-radius-sm);background:transparent;text-align:left;font:inherit;font-size:12px;line-height:18px;cursor:text}
+.wsm-pathButton{flex:1 1 auto;min-width:0;padding:0;border:0;border-radius:var(--dsw-radius-sm);background:transparent;text-align:right;font:inherit;font-size:12px;line-height:18px;cursor:text}
 .wsm-pathButton:hover{text-decoration:underline}
 .wsm-pathButton:focus-visible{outline:1px solid var(--dsw-alias-state-business-primary);outline-offset:2px}
+/* Every displayed path keeps its logical left-to-right reading order inside
+   its own bidi isolate; the RTL wrapper only moves the ellipsis to the left
+   so an overlong path keeps its tail (the item being looked at) visible. */
+.wsm-pathText{display:block;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;direction:rtl;text-align:right}
+.wsm-pathText>bdi{direction:ltr;unicode-bidi:isolate}
+/* Path inputs keep the native caret behavior: LTR order, right alignment, and
+   the end of the value in view whenever the field is not being edited. */
+.wsm-pathField{direction:ltr;text-align:right}
+/* An empty field shows its placeholder left aligned like every other text
+   field; the right alignment only matters once a path value is displayed. */
+.wsm-pathField:placeholder-shown{text-align:left}
+.wsm-selectedPath{display:flex;align-items:center;gap:4px;min-width:0}
+.wsm-selectedPath>.wsm-selectedLabel{flex:none;white-space:nowrap}
+.wsm-selectedPath>.wsm-pathText{flex:1 1 auto;min-width:0}
 .wsm-pickIcon{flex:none;display:inline-flex;align-items:center;justify-content:center;color:var(--dsw-alias-label-tertiary)}
 .wsm-pickRow[data-selected='true']{background:var(--dsw-alias-interactive-bg-hover);box-shadow:inset 0 0 0 1px var(--dsw-alias-state-business-primary)}
 .wsm-checkRow{display:flex;align-items:center;gap:6px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary);cursor:pointer}
@@ -482,9 +584,9 @@ window.__ModuleLoader__.load({
 .wsm-execMeta{display:flex;align-items:center;gap:6px;min-width:0;font-size:12px;line-height:16px;color:var(--dsw-alias-label-tertiary)}
 .wsm-execBadge{flex:none;padding:0 6px;border-radius:999px;background:var(--dsw-alias-interactive-bg-hover);font-size:11px;line-height:18px;color:var(--dsw-alias-label-secondary)}
 /* The working directory closes the meta row at the far right; auto margins
-   absorb the slack so it hugs the edge even after a short badge set, and the
-   ellipsis trims the path's tail rather than pushing the actions column. */
-.wsm-execCwd{flex:0 1 auto;min-width:0;margin-left:auto;text-align:right;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+   absorb the slack so it hugs the edge even after a short badge set. The
+   shared path rule trims the head, keeping the tail readable. */
+.wsm-execCwd{flex:0 1 auto;min-width:0;margin-left:auto}
 .wsm-execCommand{font-size:12px;line-height:16px;color:var(--dsw-alias-label-secondary);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .wsm-execActions{flex:none;display:flex;align-items:center;gap:2px}
 .wsm-execDisabled{opacity:.4;cursor:not-allowed}
@@ -585,18 +687,16 @@ window.__ModuleLoader__.load({
 .wsm-topicGroupRow[data-drop-position='inside']{background:var(--dsw-alias-interactive-bg-hover);box-shadow:inset 0 0 0 1px var(--dsw-alias-state-business-primary)}
 .wsm-topicGroupRow[data-dragging='true']{opacity:.45}
 .wsm-topicGroupRow[data-current='true'] .wsm-topicGroupIcon{color:var(--dsw-alias-state-business-primary)}
-/* Group logo badge: while a FOLDED group has an active Session (running,
-   waiting for the user, unread completion, recently updated, or viewed)
-   somewhere in its subtree — so the row is hidden behind the fold — a small
-   green dot rides the layer logo's top-right corner. An expanded group shows
-   its active rows and carries no badge. The icon slot becomes the badge's
-   containing block; the badge is drawn with the shared success token so it
-   matches the shipped Session row's "done" dot, and sits on a row-colored
-   ring so it reads against the logo's strokes. Because it lives inside the
-   icon slot, it follows the hover swap and disappears together with the
-   logo — the expand triangle never carries it. */
+/* Group logo badge: a folded group summarizes the unread Sessions hidden in
+   its subtree. Critical (red) outranks error (yellow), which outranks unread
+   (green). An expanded group shows its rows and carries no badge. The icon
+   slot is the badge's containing block, so the badge follows the logo's hover
+   swap and never moves onto the expand triangle. */
 .wsm-topicGroupIcon{position:relative}
-.wsm-topicGroupBadge{position:absolute;top:-3px;right:-3px;width:8px;height:8px;border-radius:50%;background:var(--dsw-alias-state-success-primary);box-shadow:0 0 0 1.5px var(--dsw-alias-bg-base);pointer-events:none}
+.wsm-topicGroupBadge{position:absolute;top:-3px;right:-3px;width:8px;height:8px;border-radius:50%;box-shadow:0 0 0 1.5px var(--dsw-alias-bg-base);pointer-events:none}
+.wsm-topicGroupBadge[data-state='unread']{background:var(--dsw-alias-state-success-primary)}
+.wsm-topicGroupBadge[data-state='failed']{background:var(--dsw-alias-state-warn-primary)}
+.wsm-topicGroupBadge[data-state='critical']{background:var(--dsw-alias-state-error-primary)}
 /* Group row: like the workspace row, the group logo swaps to the expand
    triangle on hover — only one icon cell shows at a time. */
 .wsm-topicGroupRow .wsm-topicChevron{display:none}
@@ -630,11 +730,13 @@ window.__ModuleLoader__.load({
    ellipsis does. */
 .wsm-topicExecMarker{color:var(--dsw-alias-label-tertiary)}
 .wsm-topicExecMarker[aria-expanded='true']{color:var(--dsw-alias-label-primary)}
-.wsm-topicSessionRow{position:relative;display:flex;align-items:center;gap:8px;height:32px;padding:0 6px 0 calc(6px + var(--dsh-workspace-indent, 0px));border-radius:var(--dsw-radius-sm);cursor:pointer;color:var(--dsw-alias-label-primary);user-select:none}
-/* A Session row that lives under a group sits one 12px step right of the
-   group's own icon slot at every nesting level, so its status slot lands
-   under the group's name and the title clears the group logo. Ungrouped
-   Sessions stay flush with the Workspace's folder, like the shipped rows. */
+.wsm-topicSessionRow{position:relative;display:flex;align-items:center;gap:6px;height:32px;padding:0 6px 0 calc(18px + var(--dsh-workspace-indent, 0px));border-radius:var(--dsw-radius-sm);cursor:pointer;color:var(--dsw-alias-label-primary);user-select:none}
+/* A Session and a group at the same level share both leading edges: the
+   status slot lines up with the group logo, and the title lines up with the
+   group name. Ungrouped Sessions at the Workspace's outer level use this
+   same geometry. A group's direct Sessions and its subgroups are children of
+   that group: both take the subgroup list's extra 12px step, keeping their
+   icons and names aligned with each other without flattening the hierarchy. */
 .wsm-topicGroupBody>.wsm-topicSessionRow{padding-left:calc(30px + var(--dsh-workspace-indent, 0px))}
 .wsm-topicGroupBody>.wsm-topicOverflowActions{padding-left:calc(54px + var(--dsh-workspace-indent, 0px))}
 @media (hover:hover){.wsm-topicSessionRow:hover{background:var(--dsw-alias-interactive-bg-hover)}}
@@ -671,8 +773,81 @@ window.__ModuleLoader__.load({
 @media (hover:hover){.wsm-topicOverflowButton:hover{color:var(--dsw-alias-label-secondary)}}
 .wsm-topicHover{display:flex;flex-direction:column;gap:8px}
 .wsm-topicHoverTitle{font-size:14px;line-height:20px;color:var(--dsw-alias-hovercard-label-primary);overflow-wrap:anywhere}
-.wsm-topicHoverPath{font-size:12px;line-height:16px;color:var(--dsw-alias-hovercard-label-secondary);word-break:break-all}
+.wsm-topicHoverPath{font-size:12px;line-height:16px;color:var(--dsw-alias-hovercard-label-secondary)}
 .wsm-topicHoverTime{font-size:12px;line-height:16px;color:var(--dsw-alias-hovercard-label-secondary)}
+/* The terminal dock: the application-wide bottom panel, in the frame's
+   shell.bottom seat below the three columns, so the transcript, the sidebar,
+   and the rest of the page stay visible and usable above it and merely get
+   a shorter column while it is open. That seat spans under the sidebar
+   column too, so two rules below re-shape the frame's own grid, keyed only
+   on the shell's stable marks: the bottom row starts at the centre column
+   and the sidebar column spans both grid rows, so the sidebar keeps showing
+   its own content down to the window floor beside the panel instead of a
+   strip being painted under it. The dock is root-scoped: it never unmounts
+   on a Session switch or main-panel navigation. Dragging its top edge, or ↑/↓
+   on the focused handle, changes the height, which is remembered across
+   reloads. Minimizing only hides the panel (the frame's bottom row then
+   reserves no space); the panes (and their xterm instances) stay mounted, so
+   the processes and their scrollback survive. The launcher is a
+   body-portaled fixed button pinned to the left of the shipped Workspace
+   search button, so the native header keeps its own layout, clipping, and
+   search animation. It never unmounts: with the dock open it stays in place
+   as a pressed toggle (data-open), so waking the dock is a state change on
+   the button rather than the button appearing. */
+.wsm-terminalLauncher{position:fixed;z-index:890;display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;padding:0;border:none;border-radius:var(--dsw-radius-sm);background:transparent;color:var(--dsw-alias-label-tertiary);cursor:pointer}
+@media (hover:hover){.wsm-terminalLauncher:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}}
+.wsm-terminalLauncher[data-open='true']{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}
+.wsm-terminalLauncher[data-state='running']{color:var(--dsw-alias-state-success-primary)}
+.wsm-terminalLauncher[data-state='failed']{color:var(--dsw-alias-state-error-primary)}
+.wsm-terminalLauncherCount{position:absolute;top:-4px;right:-4px;box-sizing:border-box;min-width:14px;height:14px;padding:0 3px;border:0.5px solid var(--dsw-alias-state-success-primary);border-radius:7px;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-state-success-primary);font-size:9px;line-height:13px;text-align:center;font-variant-numeric:tabular-nums;pointer-events:none}
+.wsm-terminalLauncher:focus-visible{outline:var(--dsw-focus-ring-width,1px) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:-2px}
+/* Beside the sidebar, never under it. The frame is a CSS grid:
+   grid-template-columns: <sidebar> <centre> <right>;
+   grid-template-rows: minmax(0, 1fr) auto.
+   The bottom row (data-shell-bottom) must start at column 2 so the terminal
+   sits under the centre column, and the sidebar column must span both rows
+   so it keeps running down to the window floor. The frame's sidebar column
+   is the div that wraps the sidebar slot outlet (data-slot='sidebar'). */
+div:has(> [data-shell-bottom]) > [data-shell-bottom]{grid-column:2 / -1 !important}
+div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / span 2 !important}
+.wsm-terminalDock{position:relative;box-sizing:border-box;display:flex;flex-direction:column;min-width:0;min-height:0;width:100%;border-top:0.5px solid var(--dsw-alias-border-l3);background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);font-size:13px;line-height:20px}
+.wsm-terminalDock[data-open='false']{display:none}
+.wsm-terminalResizer{flex:none;position:relative;width:100%;height:8px;padding:0;border:0;background:transparent;color:var(--dsw-alias-label-tertiary);cursor:row-resize;touch-action:none;user-select:none}
+.wsm-terminalResizer::before{content:'';position:absolute;top:3px;left:50%;width:36px;height:2px;border-radius:1px;background:currentColor;transform:translateX(-50%);opacity:0.6}
+@media (hover:hover){.wsm-terminalResizer:hover::before{opacity:1;background:var(--dsw-alias-state-business-primary)}}
+.wsm-terminalResizer[data-dragging='true']::before{opacity:1;background:var(--dsw-alias-state-business-primary)}
+.wsm-terminalResizer:focus-visible{outline:var(--dsw-focus-ring-width,1px) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:-2px}
+.wsm-terminalHeader{flex:none;display:flex;align-items:center;gap:8px;min-width:0;height:36px;padding:0 8px 0 12px;border-bottom:0.5px solid var(--dsw-alias-border-l3);background:var(--dsw-alias-bg-base)}
+.wsm-terminalBrand{flex:none;display:inline-flex;align-items:center;gap:6px;font-weight:500;color:var(--dsw-alias-label-primary);white-space:nowrap}
+.wsm-terminalTabs{flex:1 1 auto;display:flex;align-items:center;gap:4px;min-width:0;overflow-x:auto;scrollbar-width:thin}
+.wsm-terminalTabs::-webkit-scrollbar{height:6px}
+.wsm-terminalTabs::-webkit-scrollbar-thumb{background:var(--dsw-alias-scrollbar-bg-l2);border-radius:3px}
+.wsm-terminalTab{flex:none;display:inline-flex;align-items:center;gap:4px;height:28px;max-width:220px;padding:0 4px 0 10px;border:0.5px solid transparent;border-radius:var(--dsw-radius-sm);background:transparent;color:var(--dsw-alias-label-secondary);font:inherit}
+.wsm-terminalTab:hover{background:var(--dsw-alias-interactive-bg-hover)}
+.wsm-terminalTab[data-active='true']{background:var(--dsw-alias-interactive-bg-hover);border-color:var(--dsw-alias-border-l3);color:var(--dsw-alias-label-primary)}
+.wsm-terminalTabLabel{flex:0 1 auto;min-width:0;max-width:160px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;border:none;background:transparent;padding:0;font:inherit;color:inherit;cursor:pointer}
+.wsm-terminalTabState{flex:none;width:6px;height:6px;border-radius:50%;background:var(--dsw-alias-label-tertiary)}
+.wsm-terminalTabState[data-state='running']{background:var(--dsw-alias-state-success-primary)}
+.wsm-terminalTabState[data-state='failed']{background:var(--dsw-alias-state-error-primary)}
+.wsm-terminalIconBtn{flex:none;display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;padding:0;border:none;border-radius:var(--dsw-radius-xs);background:transparent;color:var(--dsw-alias-label-tertiary);cursor:pointer}
+@media (hover:hover){.wsm-terminalIconBtn:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}}
+.wsm-terminalIconBtn:focus-visible,.wsm-terminalTabLabel:focus-visible,.wsm-terminalMinimize:focus-visible,.wsm-terminalNew:focus-visible{outline:var(--dsw-focus-ring-width,1px) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:-2px}
+.wsm-terminalNew{flex:none;display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;padding:0;border:none;border-radius:var(--dsw-radius-sm);background:transparent;color:var(--dsw-alias-label-secondary);cursor:pointer}
+@media (hover:hover){.wsm-terminalNew:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}}
+.wsm-terminalNew:disabled{opacity:0.5;cursor:default}
+.wsm-terminalStatus{flex:none;max-width:40%;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--dsw-alias-label-tertiary);font-size:12px;line-height:18px}
+.wsm-terminalStatus[data-state='failed']{color:var(--dsw-alias-state-error-primary)}
+.wsm-terminalMinimize{flex:none;display:inline-flex;align-items:center;gap:4px;height:26px;padding:0 8px;border:0.5px solid var(--dsw-alias-border-l3);border-radius:var(--dsw-radius-sm);background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;font-size:12px;cursor:pointer}
+@media (hover:hover){.wsm-terminalMinimize:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}}
+.wsm-terminalBody{position:relative;flex:none;height:var(--wsm-terminal-height,320px);min-height:0;min-width:0;overflow:hidden;background:#101014}
+.wsm-terminalPane{position:absolute;inset:0;box-sizing:border-box;padding:8px;background:#101014}
+.wsm-terminalPane[data-active='false']{display:none}
+.wsm-terminalScreen{width:100%;height:100%}
+.wsm-terminalNotice{position:absolute;top:12px;left:50%;transform:translateX(-50%);z-index:2;padding:2px 8px;border:0.5px solid #2a2a33;border-radius:var(--dsw-radius-sm);background:#101014;color:#8a8a96;font-size:11px;line-height:16px;pointer-events:none}
+.wsm-terminalPane .xterm{height:100%}
+.wsm-terminalPane .xterm-viewport{background:#101014!important;scrollbar-color:#3a3a46 transparent}
+.wsm-terminalEmpty,.wsm-terminalLoading{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;color:#8a8a96;text-align:center;padding:24px}
+.wsm-terminalEmptyTitle{font-size:14px;line-height:20px;color:#b9b9c2}
 `
 
     /** Minimal observable store; the browser bundle cannot import the Client store package. */
@@ -690,6 +865,1597 @@ window.__ModuleLoader__.load({
           for (const listener of [...listeners]) listener()
         },
       }
+    }
+
+    /**
+     * Advance one terminal's reading reminder from the Host cursor it has
+     * reached. Output is an event even when the bounded Host cursor does not
+     * change; a completion likewise counts with or without a final chunk.
+     * Only the selected tab of an open dock is viewed, and each tab carries
+     * one reminder no matter how many chunks arrived.
+     */
+    function updateTerminalReadState(record, viewing, hasEvent, settled = false) {
+      const wasUnread = record.unread
+      if (viewing) {
+        record.readCursor = record.cursor
+        record.unread = false
+      } else if (settled || (hasEvent && record.cursor >= record.readCursor)) {
+        record.unread = true
+      }
+      return record.unread !== wasUnread
+    }
+
+    /* ------------------------------------------------------ terminal dock */
+
+    /** Font stack the terminal falls back to after the theme's terminal font. */
+    const TERMINAL_FONT_STACK = 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'
+    /** Default terminal size when the Theme snapshot carries no terminal role. */
+    const TERMINAL_FONT_SIZE = 13
+    /** Per-terminal xterm scrollback; the Host keeps the authoritative tail. */
+    const TERMINAL_SCROLLBACK = 2_000
+    /** Most UTF-16 code units one `terminal.write` operation accepts. */
+    const TERMINAL_WRITE_LIMIT = 64 * 1024
+    /** Launcher geometry, matching the shipped search button's 28px row. */
+    const TERMINAL_LAUNCHER_SIZE = 28
+    const TERMINAL_LAUNCHER_GAP = 4
+    /** Frames to keep following a moving sidebar (drawer slide, width drag). */
+    const TERMINAL_LAUNCHER_FOLLOW_FRAMES = 40
+    /** Width of the native sidebar workspace header's search button. */
+    const TERMINAL_HEADER_BUTTON = 'button[aria-expanded]'
+
+    /** Resolve the terminal font family the same way the shipped terminal does. */
+    function terminalFontFamily(list) {
+      return list === '' || typeof list !== 'string'
+        ? TERMINAL_FONT_STACK
+        : `${list}, ${TERMINAL_FONT_STACK}`
+    }
+
+    /**
+     * The terminal screens keep a fixed dark palette regardless of the
+     * DSH theme: the panel is black-based on purpose, so colors never
+     * follow the app's light or dark mode.
+     */
+    const TERMINAL_PALETTE = Object.freeze({
+      background: '#101014',
+      foreground: '#e6e6e6',
+      cursor: '#e6e6e6',
+      cursorAccent: '#101014',
+      selectionBackground: '#3a3a46',
+      selectionForeground: '#ffffff',
+      selectionInactiveBackground: '#2a2a33',
+    })
+
+    /** Insert the vendored xterm stylesheet once; the plugin unload removes it. */
+    function installTerminalStyle(css) {
+      const id = 'workspace-magic-terminal-css'
+      let element = document.getElementById(id)
+      if (element === null) {
+        element = document.createElement('style')
+        element.id = id
+        element.dataset.pluginCss = 'workspace-magic-terminal'
+        document.head.appendChild(element)
+      }
+      if (element.textContent !== css) element.textContent = css
+    }
+
+    /**
+     * Client side of the Host's application-wide terminals: the dock's open
+     * state, the tab list, and one output pump per subscribed tab. The Host owns
+     * the PTYs and their output buffers; this only addresses them by id and
+     * mirrors their state into a store the dock subscribes to.
+     */
+    function createTerminalSource({ onAutoMinimize } = {}) {
+      const store = createStore({
+        open: false,
+        activeId: null,
+        tabs: [],
+        syncing: false,
+        starting: 0,
+        error: null,
+      })
+      /** @type {Map<string, object>} */
+      const records = new Map()
+      /** Tab ids in Host insertion order. */
+      const order = []
+      /**
+       * Exit watchers registered by background executions: an execution whose
+       * tab vanishes (closed by hand or lost with the page) must still raise
+       * its completion notice, since nothing else watches that tab.
+       * @type {Map<string, (reason: string, detail?: object) => void>}
+       */
+      const exitWatchers = new Map()
+      let opened = false
+      let activeId = null
+      let error = null
+      let disposed = false
+      let syncing = null
+      let starting = 0
+      let online = false
+
+      const snapshot = () => ({
+        open: opened,
+        activeId,
+        tabs: order.map(id => records.get(id).info),
+        unreadCount: order.reduce((count, id) => count + (records.get(id).unread ? 1 : 0), 0),
+        syncing: syncing !== null,
+        starting,
+        error,
+        reconnecting: order.filter(id => records.get(id).failures > 0),
+      })
+
+      const publish = () => {
+        if (disposed) return
+        store.set(snapshot())
+      }
+
+      /** Which Host facts the dock and the status line care about. */
+      const INFO_FIELDS = ['title', 'state', 'closed', 'exitCode', 'signal', 'error', 'cols', 'rows', 'pid', 'endedAt', 'cwd']
+
+      const sameInfo = (left, right) => INFO_FIELDS.every(key => left[key] === right[key])
+
+      const newRecord = (info) => ({
+        id: info.id,
+        info: { ...info },
+        cursor: 0,
+        readCursor: 0,
+        seeded: false,
+        done: false,
+        unread: false,
+        subscribers: new Set(),
+        epoch: 0,
+        timer: null,
+        pumping: false,
+        again: false,
+        failures: 0,
+        lastCols: info.cols,
+        lastRows: info.rows,
+        writeChain: Promise.resolve(),
+      })
+
+      /** Merge one Host info object into a record; report whether anything visible changed. */
+      const applyInfo = (record, info) => {
+        if (info === null || typeof info !== 'object') return false
+        const next = { ...record.info, ...info }
+        if (sameInfo(record.info, next)) return false
+        record.info = next
+        return true
+      }
+
+      /** Add a Host terminal to the tab order or update its existing record. */
+      const addInfo = (info, fresh = false) => {
+        if (info === null || typeof info !== 'object' || typeof info.id !== 'string') return undefined
+        let record = records.get(info.id)
+        let changed = false
+        if (record === undefined) {
+          record = newRecord(info)
+          records.set(info.id, record)
+          order.push(info.id)
+          changed = true
+          // A new Host tab is a new event while another tab (or a minimized
+          // dock) owns the view. The open + immediately selected tab is the
+          // one exception: its retained tail is already on screen.
+          if (fresh && !opened) record.unread = true
+        } else if (applyInfo(record, info)) {
+          changed = true
+        }
+        return { record, changed }
+      }
+
+      /** Polling delay: the active tab faster, other tabs slower. */
+      const delayFor = (record) => {
+        if (record.failures > 0) {
+          return Math.min(2_000, 250 * (2 ** Math.min(record.failures, 4)))
+        }
+        return record.id === activeId ? 100 : 400
+      }
+
+      const schedule = (record) => {
+        // While the dock is minimized nothing is visible, so no polls run.
+        // The Host keeps the tail; opening resumes from the saved cursor.
+        if (disposed || !opened || record.timer !== null || record.pumping || record.done || record.subscribers.size === 0) return
+        record.timer = setTimeout(() => {
+          record.timer = null
+          void pump(record)
+        }, delayFor(record))
+      }
+
+      /** Poll now, or as soon as the in-flight poll settles. */
+      const kick = (record) => {
+        if (disposed || !opened || record.done || record.subscribers.size === 0) return
+        if (record.pumping) {
+          record.again = true
+          return
+        }
+        if (record.timer !== null) {
+          clearTimeout(record.timer)
+          record.timer = null
+        }
+        void pump(record)
+      }
+
+      /** One read from the Host, then deliver only the unseen tail. */
+      const pump = async (record) => {
+        if (record.pumping || disposed || record.subscribers.size === 0) return
+        record.pumping = true
+        record.again = false
+        const epoch = record.epoch
+        // The reading state is evaluated against the view when the answer
+        // arrives; activate/open acknowledge the previous tab immediately.
+        const viewing = opened && record.id === activeId
+        // Only a visible request advances this tab's read cursor. An answer
+        // for another tab must retain its own unread event.
+        if (viewing) record.unread = false
+        try {
+          const result = await call('terminal.read', { id: record.id, cursor: record.cursor })
+          if (disposed || record.epoch !== epoch || records.get(record.id) !== record) return
+          if (result === null || typeof result !== 'object') throw new Error('terminal read failed')
+          const hadFailures = record.failures > 0
+          record.failures = 0
+          record.cursor = typeof result.cursor === 'number' ? result.cursor : record.cursor
+          const changed = applyInfo(record, result.terminal)
+          if (changed || hadFailures) publish()
+          if (error !== null) {
+            error = null
+            publish()
+          }
+          const output = typeof result.output === 'string' ? result.output : ''
+          const truncated = result.truncated === true
+          const reset = record.seeded === false || truncated
+          record.seeded = true
+          if (updateTerminalReadState(record, viewing, output !== '', record.info.closed === true)) publish()
+          if (reset || output !== '') {
+            for (const subscriber of [...record.subscribers]) {
+              try {
+                subscriber({ output, reset, truncated, terminal: record.info })
+              } catch (subscriberError) {
+                console.error('[wsm] 终端输出处理失败：', subscriberError)
+              }
+            }
+          }
+          if (record.info.closed === true) {
+            // Output has ended (the process is gone and its stream drained),
+            // so the Host buffer can never grow again.
+            record.done = true
+          }
+        } catch (caught) {
+          if (disposed || record.epoch !== epoch || records.get(record.id) !== record) return
+          const code = typeof caught?.code === 'string' ? caught.code : ''
+          const message = caught instanceof Error ? caught.message : String(caught)
+          if (code === 'terminal/not-found') {
+            // The Host no longer tracks this id: the terminal was closed
+            // elsewhere (another page, a close still in flight when the
+            // pane's poll raced it, or a Host restart). The tab is gone, not
+            // failed — prune it so the tab bar reflects the Host instead of
+            // leaving a phantom "failed" tab behind. removeRecord publishes.
+            removeRecord(record.id)
+          } else if (code === 'terminal-unavailable' || code === 'terminal/unavailable') {
+            record.done = true
+            if (applyInfo(record, { ...record.info, state: 'failed', closed: true, error: message })) publish()
+          } else {
+            record.failures = Math.min(record.failures + 1, 8)
+            publish()
+          }
+        } finally {
+          record.pumping = false
+          if (disposed || records.get(record.id) !== record) return
+          if (record.subscribers.size === 0) return
+          if (record.again) {
+            record.again = false
+            kick(record)
+          } else if (!record.done) {
+            schedule(record)
+          }
+        }
+      }
+
+      /** Read the Host's terminal list and merge it into the tab order. */
+      const sync = () => {
+        if (syncing !== null) return syncing
+        // Only tabs that already existed when this list request began may be
+        // pruned: a create that lands while the list is in flight is newer
+        // than the list's answer and must survive it.
+        const knownAtStart = new Set(order)
+        const promise = (async () => {
+          try {
+            const list = await call('terminal.list')
+            if (disposed) return
+            let changed = false
+            const listed = new Set()
+            for (const info of Array.isArray(list) ? list : []) {
+              if (typeof info?.id === 'string') listed.add(info.id)
+              const merged = addInfo(info)
+              if (merged?.changed === true) changed = true
+            }
+            if (Array.isArray(list)) {
+              // A successful list is authoritative: terminals closed by
+              // another page (or gone with a Host restart) leave the order.
+              // A create response is recorded only after the Host has added
+              // the terminal; knownAtStart keeps such a fresh tab alive when
+              // an older list response arrives after it.
+              for (const id of [...order]) {
+                if (listed.has(id) || !knownAtStart.has(id)) continue
+                removeRecord(id)
+                changed = true
+              }
+              if (activeId === null && order.length > 0) {
+                // Restored terminals are listed oldest first; the newest one
+                // is the closest to what the person was last looking at.
+                activeId = order[order.length - 1]
+                const selected = records.get(activeId)
+                if (opened && selected !== undefined) {
+                  selected.unread = false
+                  selected.readCursor = selected.cursor
+                }
+                changed = true
+              } else if (activeId !== null && !records.has(activeId)) {
+                // The active tab disappeared on the Host while this page was
+                // away; fall back to the newest surviving tab.
+                activeId = order[order.length - 1] ?? null
+                const selected = records.get(activeId)
+                if (opened && selected !== undefined) {
+                  selected.unread = false
+                  selected.readCursor = selected.cursor
+                }
+                changed = true
+              }
+            }
+            if (error !== null) {
+              error = null
+              changed = true
+            }
+            online = true
+            if (changed) publish()
+          } catch (caught) {
+            if (!disposed) {
+              error = {
+                code: typeof caught?.code === 'string' ? caught.code : undefined,
+                message: caught instanceof Error ? caught.message : String(caught),
+              }
+              publish()
+            }
+            throw caught
+          } finally {
+            if (!disposed && syncing === promise) {
+              syncing = null
+              publish()
+            }
+          }
+        })()
+        syncing = promise
+        publish()
+        return promise
+      }
+
+      /**
+       * Start one output subscription. The pane resets its xterm on the first
+       * event and whenever the Host reports a truncated read.
+       */
+      const subscribe = (id, callback) => {
+        const record = records.get(id)
+        if (record === undefined || typeof callback !== 'function') return () => {}
+        const first = record.subscribers.size === 0
+        record.subscribers.add(callback)
+        if (first) {
+          // Re-read the retained tail so a remounted pane rebuilds its screen.
+          record.cursor = 0
+          record.seeded = false
+          record.done = false
+          record.failures = 0
+          record.epoch += 1
+          kick(record)
+        }
+        return () => {
+          if (!record.subscribers.delete(callback)) return
+          if (record.subscribers.size > 0) return
+          record.epoch += 1
+          if (record.timer !== null) {
+            clearTimeout(record.timer)
+            record.timer = null
+          }
+        }
+      }
+
+      /** Show the dock, restoring Host terminals that predate this page. */
+      const open = () => {
+        if (opened && syncing !== null) return
+        opened = true
+        error = null
+        if (activeId !== null) {
+          const record = records.get(activeId)
+          if (record !== undefined) {
+            record.unread = false
+            record.readCursor = record.cursor
+          }
+        }
+        publish()
+        for (const record of records.values()) kick(record)
+        void sync().catch(() => {})
+      }
+
+      /** Hide the dock; panes, pumps, and Host processes stay alive. */
+      const minimize = () => {
+        if (!opened) return
+        opened = false
+        // No poll runs while nothing is on screen; opening resumes every
+        // subscribed tab from the cursor it already reached.
+        for (const record of records.values()) {
+          if (record.timer !== null) {
+            clearTimeout(record.timer)
+            record.timer = null
+          }
+        }
+        publish()
+      }
+
+      const activate = (id) => {
+        const record = records.get(id)
+        if (record === undefined) return
+        activeId = id
+        opened = true
+        record.unread = false
+        record.readCursor = record.cursor
+        publish()
+        kick(record)
+      }
+
+      /** Create one new Host terminal and make its tab the active one. */
+      const create = async (payload = {}) => {
+        const nextPayload = payload !== null && typeof payload === 'object' ? { ...payload } : {}
+        const foreground = nextPayload.background !== true
+        starting += 1
+        // Opening is a local view transition, not a Host operation. Show the
+        // panel and start loading xterm before shell resolution / PTY creation
+        // can block a new execution. A background execution stays minimized.
+        if (foreground && !opened) open()
+        else publish()
+        try {
+          // The first list establishes Host order and existing names. Once it
+          // has succeeded, later executions must not queue behind another list
+          // request: open() above already refreshes a dock that was minimized,
+          // and a racing response preserves records created after it began.
+          if (!online) {
+            try { await sync() } catch { /* creation still gets its own attempt */ }
+          }
+          if (typeof nextPayload.title === 'string' && nextPayload.title.trim() !== '') {
+            nextPayload.title = terminalTabTitle(
+              order.map(id => records.get(id).info),
+              nextPayload.title.trim(),
+            )
+          }
+          let info
+          try {
+            info = await call('terminal.create', nextPayload)
+          } catch (caught) {
+            if (!disposed && (caught?.code === 'terminal/unavailable'
+              || caught?.code === 'terminal-unavailable' || caught?.code === 'route-missing')) {
+              error = {
+                code: caught.code,
+                message: caught instanceof Error ? caught.message : String(caught),
+              }
+              publish()
+            }
+            throw caught
+          }
+          if (disposed) return info
+          addInfo(info, true)
+          // A background run lands in the dock without expanding it: the panel
+          // stays minimized and whatever the page was looking at keeps its place.
+          if (foreground) {
+            activeId = info.id
+            opened = true
+            const record = records.get(info.id)
+            record.unread = false
+            record.readCursor = record.cursor
+          } else {
+            if (activeId === null && order.length > 0) activeId = order[order.length - 1]
+            records.get(info.id).unread = true
+            watchSettled(info.id, (detail) => {
+              if (detail === null) return
+              const record = records.get(info.id)
+              if (record === undefined) return
+              if (updateTerminalReadState(record, opened && activeId === info.id, false, true)) publish()
+            })
+          }
+          error = null
+          publish()
+          for (const record of records.values()) kick(record)
+          return records.get(info.id).info
+        } finally {
+          starting = Math.max(0, starting - 1)
+          publish()
+        }
+      }
+
+      /**
+       * Watch one tab until it leaves the dock, then report how it ended. The
+       * watcher fires once, on dispose, or when the run settles through its
+       * own path (the execution runner unregisters it first).
+       */
+      const watchExit = (id, callback) => {
+        if (typeof id !== 'string' || typeof callback !== 'function') return () => {}
+        exitWatchers.set(id, callback)
+        return () => { if (exitWatchers.get(id) === callback) exitWatchers.delete(id) }
+      }
+
+      /**
+       * Settled-fact watchers for background runs. A minimized dock runs no
+       * output pumps, so nothing else notices a background process finishing;
+       * one polling loop per watched tab asks the Host's cheap list (which
+       * answers for every terminal at once) until the tab settles.
+       * @type {Map<string, Array<{stop: () => void}>>}
+       */
+      const settleWatchers = new Map()
+
+      /**
+       * Poll one background tab until its process settles, then resolve with
+       * the settled facts. `null` means the tab left the dock — its own exit
+       * watcher has already reported how. The page going away just stops the
+       * timers; the tab and its output stay in the Host.
+       */
+      const watchSettled = (id, callback) => {
+        if (typeof id !== 'string' || typeof callback !== 'function') return () => {}
+        let timer = null
+        let stopped = false
+        const entry = {
+          stop: () => {
+            if (stopped) return
+            stopped = true
+            if (timer !== null) clearTimeout(timer)
+            const watchers = (settleWatchers.get(id) ?? []).filter(other => other !== entry)
+            if (watchers.length === 0) settleWatchers.delete(id)
+            else settleWatchers.set(id, watchers)
+          },
+        }
+        const watchers = settleWatchers.get(id) ?? []
+        watchers.push(entry)
+        settleWatchers.set(id, watchers)
+        const step = async () => {
+          if (stopped) return
+          try {
+            const list = await call('terminal.list')
+            if (stopped) return
+            const latest = Array.isArray(list) ? list.find(item => item?.id === id) : undefined
+            if (latest === undefined || latest.state !== 'running') {
+              entry.stop()
+              callback(latest === undefined ? null : { ...latest })
+              return
+            }
+            const record = records.get(id)
+            if (record !== undefined && applyInfo(record, latest)) publish()
+          } catch {
+            // One failed list is not a failed run; the next tick retries.
+          }
+          if (!stopped) timer = setTimeout(() => { void step() }, 1_000)
+        }
+        void step()
+        return entry.stop
+      }
+
+      const removeRecord = (id) => {
+        const record = records.get(id)
+        if (record === undefined) return
+        const watcher = exitWatchers.get(id)
+        if (watcher !== undefined) {
+          exitWatchers.delete(id)
+          // A vanished tab is never a completed run: closing it terminates the
+          // process, and a lost tab means nobody can see its output any more.
+          watcher(record.info.state === 'failed' ? 'failed' : 'closed', record.info)
+        }
+        // Its settle poller has nothing left to ask about.
+        for (const entry of settleWatchers.get(id) ?? []) entry.stop()
+        settleWatchers.delete(id)
+        const index = order.indexOf(id)
+        if (index >= 0) order.splice(index, 1)
+        records.delete(id)
+        record.epoch += 1
+        record.done = true
+        record.subscribers.clear()
+        if (record.timer !== null) {
+          clearTimeout(record.timer)
+          record.timer = null
+        }
+        if (activeId === id) {
+          const nextIndex = Math.min(index, order.length - 1)
+          activeId = nextIndex >= 0 ? order[nextIndex] : null
+          const next = records.get(activeId)
+          if (next !== undefined) {
+            next.unread = false
+            next.readCursor = next.cursor
+          }
+        }
+        // An empty dock is only useful when explicitly opened. Once its last
+        // tab goes away — here, on another page, or through a racing read —
+        // give the space back instead of leaving an empty panel on screen. If
+        // that hidden panel owned focus, return it to the launcher just like
+        // an explicit minimize; the view performs the actual DOM hand-off.
+        if (order.length === 0 && opened) {
+          opened = false
+          onAutoMinimize?.()
+        }
+        publish()
+      }
+
+      /** Close one Host terminal and drop its tab. */
+      const close = async (id) => {
+        let value
+        try {
+          value = await call('terminal.close', { id })
+        } catch (caught) {
+          if (caught?.code !== 'terminal/not-found') throw caught
+          value = { closed: true }
+        }
+        removeRecord(id)
+        return value
+      }
+
+      /** Send terminal input, serialized per tab and split to the Host's write cap. */
+      const write = (id, data) => {
+        const record = records.get(id)
+        if (record === undefined || typeof data !== 'string' || data === '') return Promise.resolve(false)
+        const send = async () => {
+          let offset = 0
+          while (offset < data.length) {
+            let end = Math.min(data.length, offset + TERMINAL_WRITE_LIMIT)
+            if (end < data.length) {
+              const last = data.charCodeAt(end - 1)
+              if (last >= 0xd800 && last <= 0xdbff) end -= 1
+            }
+            try {
+              await call('terminal.write', { id, data: data.slice(offset, end) })
+            } catch (caught) {
+              if (caught?.code === 'terminal/not-running') return false
+              throw caught
+            }
+            offset = end
+          }
+          return true
+        }
+        const next = record.writeChain.catch(() => {}).then(send)
+        record.writeChain = next
+        return next
+      }
+
+      /** Tell the Host the pane's new size; unchanged sizes are not sent. */
+      const resize = async (id, cols, rows) => {
+        const record = records.get(id)
+        if (record === undefined) return
+        if (!Number.isFinite(cols) || !Number.isFinite(rows)) return
+        const nextCols = Math.min(500, Math.max(2, Math.round(cols)))
+        const nextRows = Math.min(200, Math.max(1, Math.round(rows)))
+        if (record.lastCols === nextCols && record.lastRows === nextRows) return
+        record.lastCols = nextCols
+        record.lastRows = nextRows
+        try {
+          const value = await call('terminal.resize', { id, cols: nextCols, rows: nextRows })
+          if (value?.terminal !== undefined && applyInfo(record, value.terminal)) publish()
+        } catch (caught) {
+          if (caught?.code === 'terminal/not-running' || caught?.code === 'terminal/not-found') return
+          // Let the next fit retry instead of staying stuck on a failed size.
+          record.lastCols = undefined
+          record.lastRows = undefined
+        }
+      }
+
+      /** Forget the client state. Host terminals belong to the Host and stay alive. */
+      const dispose = () => {
+        if (disposed) return
+        disposed = true
+        for (const [id, watcher] of [...exitWatchers]) {
+          exitWatchers.delete(id)
+          watcher('closed')
+        }
+        for (const entries of settleWatchers.values()) for (const entry of entries) entry.stop()
+        settleWatchers.clear()
+        for (const record of records.values()) {
+          record.epoch += 1
+          record.done = true
+          record.subscribers.clear()
+          if (record.timer !== null) clearTimeout(record.timer)
+          record.timer = null
+        }
+        records.clear()
+        order.length = 0
+      }
+
+      return { store, open, minimize, activate, create, close, write, resize, subscribe, watchExit, watchSettled, dispose, hasSynced: () => online }
+    }
+
+    /**
+     * Track the shipped Workspace search button and position the launcher just
+     * left of it. The native header is never modified; a session switch, a
+     * sidebar resize, or a drawer slide re-measures on the next frame.
+     */
+    function useTerminalLauncherAnchor(active) {
+      const [anchor, setAnchor] = useState(null)
+      useEffect(() => {
+        if (!active) {
+          setAnchor(null)
+          return undefined
+        }
+        let frame = 0
+        let follow = 0
+        let lastName = null
+        let headerNode = null
+        let buttonNode = null
+        const resizeObserver = new ResizeObserver(() => { schedule() })
+        const tick = () => {
+          frame = 0
+          measure()
+        }
+        const schedule = () => {
+          if (frame === 0) frame = window.requestAnimationFrame(tick)
+        }
+        const headerObserver = new MutationObserver(schedule)
+        const measure = () => {
+          const header = document.querySelector('[data-sidebar-workspace-header]')
+          if (header !== headerNode) {
+            if (headerNode !== null) resizeObserver.unobserve(headerNode)
+            headerNode = header
+            if (headerNode !== null) resizeObserver.observe(headerNode)
+            headerObserver.disconnect()
+            if (headerNode !== null) {
+              // Only the header's own subtree can change the search button's
+              // position or expanded state; watching the whole document here
+              // would re-measure for every streaming chat token.
+              headerObserver.observe(headerNode, {
+                childList: true,
+                subtree: true,
+                attributes: true,
+                attributeFilter: ['aria-expanded', 'tabindex'],
+              })
+            }
+          }
+          let button = null
+          let next = null
+          if (header !== null) {
+            const input = header.querySelector('input[type="text"]')
+            // Target the search button itself: the input's own search box
+            // holds the only button with `aria-expanded` here, while other
+            // header buttons may carry the same attribute in a future build.
+            button = input?.parentElement?.querySelector(TERMINAL_HEADER_BUTTON) ?? null
+            if (button !== buttonNode) {
+              if (buttonNode !== null) resizeObserver.unobserve(buttonNode)
+              buttonNode = button
+              if (buttonNode !== null) resizeObserver.observe(buttonNode)
+            }
+            if (input !== null && button !== null) {
+              const expanded = button.getAttribute('aria-expanded') === 'true' || input.tabIndex === 0
+              if (!expanded) {
+                const rect = button.getBoundingClientRect()
+                const headerRect = header.getBoundingClientRect()
+                const left = rect.left - TERMINAL_LAUNCHER_SIZE - TERMINAL_LAUNCHER_GAP
+                const top = rect.top + (rect.height - TERMINAL_LAUNCHER_SIZE) / 2
+                // The section label ("Workspaces"/"Sessions") is the header's
+                // first span; a long localized label must not sit under the
+                // launcher, so the free gap between them has to be wide enough.
+                const label = header.querySelector(':scope > span')
+                const labelRect = label === null ? null : label.getBoundingClientRect()
+                const clearOfLabel = labelRect === null || labelRect.width === 0
+                  || left >= labelRect.right + 2
+                const fullyVisible = rect.width > 0 && rect.height > 0
+                  && rect.top >= 0 && rect.bottom <= window.innerHeight
+                  && rect.left >= 0 && rect.right <= window.innerWidth
+                if (fullyVisible
+                  && clearOfLabel
+                  && left >= headerRect.left - 1
+                  && left + TERMINAL_LAUNCHER_SIZE <= headerRect.right + 1) {
+                  next = { left, top }
+                }
+              }
+            }
+          }
+          const name = next === null ? 'none' : `${next.left}:${next.top}`
+          if (name !== lastName) {
+            const changed = lastName !== null
+            lastName = name
+            setAnchor(next)
+            if (changed) follow = TERMINAL_LAUNCHER_FOLLOW_FRAMES
+          } else if (follow > 0) {
+            follow -= 1
+          }
+          if (follow > 0) schedule()
+        }
+        // The header node itself can be replaced when the Workspace view
+        // remounts; only a mutation that adds or removes a header matters.
+        const treeObserver = new MutationObserver((records) => {
+          const affectsHeader = records.some(record => [...record.addedNodes, ...record.removedNodes]
+            .some(node => node instanceof Element
+              && (node.matches('[data-sidebar-workspace-header]')
+                || node.querySelector('[data-sidebar-workspace-header]') !== null)))
+          if (affectsHeader) schedule()
+        })
+        treeObserver.observe(document.body, { childList: true, subtree: true })
+        const layoutObserver = new MutationObserver(schedule)
+        layoutObserver.observe(document.body, {
+          subtree: true,
+          attributes: true,
+          attributeFilter: [
+            'data-sidebar-collapsed',
+            'data-sidebar-drawer',
+            'data-sidebar-instant',
+            'data-dragging',
+          ],
+        })
+        window.addEventListener('resize', schedule)
+        window.addEventListener('scroll', schedule, true)
+        const visual = window.visualViewport
+        visual?.addEventListener('resize', schedule)
+        visual?.addEventListener('scroll', schedule)
+        measure()
+        return () => {
+          treeObserver.disconnect()
+          layoutObserver.disconnect()
+          headerObserver.disconnect()
+          resizeObserver.disconnect()
+          window.removeEventListener('resize', schedule)
+          window.removeEventListener('scroll', schedule, true)
+          visual?.removeEventListener('resize', schedule)
+          visual?.removeEventListener('scroll', schedule)
+          if (frame !== 0) window.cancelAnimationFrame(frame)
+        }
+      }, [active])
+      return anchor
+    }
+
+    /** "Terminal", "Terminal 2", … among the current tabs. */
+    function terminalTabTitle(tabs, base) {
+      const titles = new Set(tabs.map(tab => tab.title))
+      if (!titles.has(base)) return base
+      let index = 2
+      while (titles.has(`${base} ${index}`)) index += 1
+      return `${base} ${index}`
+    }
+
+    /**
+     * One mounted xterm instance; it stays mounted while the dock is hidden.
+     * `autoFocus` lets a pane that mounts while visible (the chunk just
+     * loaded, a tab just created) take focus; a pane that mounts because the
+     * whole dock remounted — a Session switch — leaves focus where it is.
+     */
+    function TerminalPane({
+      chunk, tab, active, visible, autoFocus = false, theme, terminal, notify, t, panelId, labelId,
+    }) {
+      const hostRef = useRef(null)
+      const termRef = useRef(null)
+      const fitRef = useRef(null)
+      const lastWriteErrorRef = useRef(0)
+      const [truncated, setTruncated] = useState(false)
+      const latestRef = useRef({ visible, active })
+      latestRef.current = { visible, active }
+      // Initialized to the first values so a mount is never a transition.
+      const wasActiveRef = useRef(active)
+      const wasVisibleRef = useRef(visible)
+
+      const fitNow = () => {
+        const term = termRef.current
+        const addon = fitRef.current
+        const host = hostRef.current
+        if (term === null || addon === null || host === null) return
+        if (!latestRef.current.visible || host.clientWidth === 0 || host.clientHeight === 0) return
+        let dimensions
+        try {
+          dimensions = addon.proposeDimensions()
+        } catch {
+          return
+        }
+        if (dimensions === undefined || dimensions === null
+          || !Number.isFinite(dimensions.cols) || !Number.isFinite(dimensions.rows)) return
+        const cols = Math.max(2, Math.min(500, dimensions.cols))
+        const rows = Math.max(1, Math.min(200, dimensions.rows))
+        if (term.cols !== cols || term.rows !== rows) term.resize(cols, rows)
+        void terminal.resize(tab.id, cols, rows)
+      }
+
+      useLayoutEffect(() => {
+        const host = hostRef.current
+        if (host === null) return undefined
+        const size = theme?.fontSizes?.terminal ?? TERMINAL_FONT_SIZE
+        const family = terminalFontFamily(theme?.fontFamilies?.terminal ?? '')
+        const term = new chunk.Terminal({
+          minimumContrastRatio: 4.5,
+          cursorBlink: true,
+          fontSize: size,
+          fontFamily: family,
+          scrollback: TERMINAL_SCROLLBACK,
+        })
+        const addon = new chunk.FitAddon()
+        term.loadAddon(addon)
+        term.open(host)
+        term.options.theme = { ...TERMINAL_PALETTE }
+        term.textarea?.setAttribute('aria-label', tab.title)
+        termRef.current = term
+        fitRef.current = addon
+        const input = term.onData(data => {
+          if (data === '') return
+          void terminal.write(tab.id, data).catch(caught => {
+            if (caught?.code === 'terminal/not-running') return
+            const now = Date.now()
+            if (now - lastWriteErrorRef.current < 2_000) return
+            lastWriteErrorRef.current = now
+            notify(t('terminal.writeError'))
+          })
+        })
+        const observer = new ResizeObserver(() => { fitNow() })
+        observer.observe(host)
+        return () => {
+          input?.dispose?.()
+          observer.disconnect()
+          termRef.current = null
+          fitRef.current = null
+          term.dispose()
+        }
+        // The chunk and terminal id are the instance's identity; theme and
+        // title changes are applied by the effects below without re-creating it.
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+      }, [chunk, tab.id, terminal])
+
+      useLayoutEffect(() => {
+        const term = termRef.current
+        const host = hostRef.current
+        if (term === null || host === null) return
+        term.options.theme = { ...TERMINAL_PALETTE }
+        const family = terminalFontFamily(theme?.fontFamilies?.terminal ?? '')
+        const size = theme?.fontSizes?.terminal ?? TERMINAL_FONT_SIZE
+        if (term.options.fontFamily !== family) term.options.fontFamily = family
+        if (term.options.fontSize !== size) term.options.fontSize = size
+        fitNow()
+      }, [theme])
+
+      useLayoutEffect(() => {
+        const term = termRef.current
+        if (term === null) return
+        term.options.disableStdin = tab.state !== 'running'
+        if (visible) fitNow()
+      }, [visible, tab.state])
+
+      useEffect(() => {
+        if (chunk === null) return undefined
+        return terminal.subscribe(tab.id, event => {
+          const term = termRef.current
+          if (term === null) return
+          if (event.reset) {
+            term.reset()
+            setTruncated(event.truncated === true)
+          }
+          if (event.output !== '') term.write(event.output)
+        })
+      }, [chunk, tab.id, terminal])
+
+      useEffect(() => {
+        const term = termRef.current
+        if (term === null) return
+        const activated = active && !wasActiveRef.current
+        const shown = visible && !wasVisibleRef.current
+        wasActiveRef.current = active
+        wasVisibleRef.current = visible
+        if (visible && active && tab.state === 'running' && (autoFocus || activated || shown)) term.focus()
+      }, [visible, active, tab.state, chunk, autoFocus])
+
+      useEffect(() => {
+        termRef.current?.textarea?.setAttribute('aria-label', tab.title)
+      }, [tab.title, chunk])
+
+      return h('div', {
+        id: panelId,
+        className: 'wsm-terminalPane',
+        'data-active': active ? 'true' : 'false',
+        'data-terminal-id': tab.id,
+        role: 'tabpanel',
+        'aria-labelledby': labelId,
+        'aria-hidden': active ? undefined : 'true',
+      }, [
+        truncated
+          ? h('div', { key: 'notice', className: 'wsm-terminalNotice', role: 'status' }, t('terminal.truncated'))
+          : null,
+        h('div', { key: 'screen', className: 'wsm-terminalScreen', ref: hostRef }),
+      ])
+    }
+
+    /** Height the dock body opens with, and the smallest it can be dragged to. */
+    const TERMINAL_DOCK_HEIGHT = 320
+    const TERMINAL_DOCK_MIN_HEIGHT = 120
+    /**
+     * Share of the window the columns keep when the dock is dragged to its
+     * tallest, and the least such room in pixels: the panel never squeezes the
+     * conversation out of the window.
+     */
+    const TERMINAL_DOCK_COLUMNS_SHARE = 0.25
+    const TERMINAL_DOCK_COLUMNS_MIN_ROOM = 240
+    /** Height change per ↑/↓ on the focused resize handle. */
+    const TERMINAL_DOCK_KEY_STEP = 24
+    /** Browser-local memory of the dock body height across reloads. */
+    const TERMINAL_HEIGHT_KEY = 'workspaceMagic.terminal.height'
+
+    /** The remembered dock height, or the default when storage has nothing usable. */
+    function readTerminalHeight() {
+      try {
+        const stored = Number(localStorage.getItem(TERMINAL_HEIGHT_KEY))
+        if (Number.isFinite(stored) && stored >= TERMINAL_DOCK_MIN_HEIGHT) return Math.round(stored)
+      } catch {
+        // Storage can be unavailable (private mode); the default height applies.
+      }
+      return TERMINAL_DOCK_HEIGHT
+    }
+
+    /** Keep the dock height for the next page load; a failure keeps this page's value. */
+    function rememberTerminalHeight(height) {
+      try {
+        localStorage.setItem(TERMINAL_HEIGHT_KEY, String(height))
+      } catch {
+        // Storage can be unavailable; the height still applies for this page load.
+      }
+    }
+
+    /** Clamp a requested dock height between the minimum and what the page can show. */
+    function terminalDockHeight(wanted, max) {
+      const floor = TERMINAL_DOCK_MIN_HEIGHT
+      const ceiling = Math.max(floor, Math.round(max))
+      // Infinity asks for the ceiling; anything non-numeric falls to the floor.
+      const asked = Number.isNaN(wanted) ? floor : Math.round(wanted)
+      return Math.min(ceiling, Math.max(floor, asked))
+    }
+
+    /**
+     * The tallest the dock body may be: the window height minus the room the
+     * columns keep (a quarter of the window, at least 240px). The panel's
+     * height comes straight off the columns, so this is what keeps the
+     * conversation usable while the panel is open.
+     */
+    function terminalDockMaxHeight() {
+      const viewport = window.innerHeight
+      if (!Number.isFinite(viewport) || viewport <= 0) return TERMINAL_DOCK_HEIGHT
+      const room = Math.max(TERMINAL_DOCK_COLUMNS_MIN_ROOM, Math.round(viewport * TERMINAL_DOCK_COLUMNS_SHARE))
+      return Math.max(TERMINAL_DOCK_MIN_HEIGHT, viewport - room)
+    }
+
+    /**
+     * Dock body height: the remembered preference, kept within what the
+     * window can show. The preference survives a smaller window (the panel is
+     * merely clamped), so a later larger window restores it. Returns the
+     * applied height, the current ceiling, and a clamping setter.
+     */
+    function useTerminalDockHeight(open) {
+      const [preferred, setPreferred] = useState(readTerminalHeight)
+      const [max, setMax] = useState(Number.POSITIVE_INFINITY)
+      useLayoutEffect(() => {
+        if (!open) return undefined
+        const measure = () => {
+          const next = terminalDockMaxHeight()
+          setMax(current => (current === next ? current : next))
+        }
+        measure()
+        window.addEventListener('resize', measure)
+        const visual = window.visualViewport
+        visual?.addEventListener('resize', measure)
+        return () => {
+          window.removeEventListener('resize', measure)
+          visual?.removeEventListener('resize', measure)
+        }
+      }, [open])
+      const resize = useCallback((wanted) => {
+        const applied = terminalDockHeight(wanted, terminalDockMaxHeight())
+        setPreferred(applied)
+        return applied
+      }, [])
+      return { height: terminalDockHeight(preferred, max), max, resize }
+    }
+
+   /**
+    * The launcher button beside the shipped Workspace search button, plus the
+    * Ctrl/⌘+Shift+M chord. Both live at the root so the chord works whether
+    * or not a Conversation is showing the dock. The button never unmounts:
+    * a minimized dock shows it as a plain opener, an open dock keeps it in
+    * place as a pressed toggle (clicking it minimizes again), so waking the
+    * dock is a state change on the button rather than the button appearing.
+     * It counts tabs with unread new output or a new completion and takes
+     * the error colour when a tab has failed. After a minimize that hid the focused dock, `launcherFocus`
+    * asks this component to hand focus to the button once it has been
+    * re-measured.
+    */
+    function TerminalLauncher(props) {
+      const { useTerminal, terminal, launcherFocus, t } = props
+      const state = useTerminal(value => value)
+      const open = state.open === true
+      const getPortal = typeof props.useDocumentPortal === 'function' ? props.useDocumentPortal : () => null
+      const Portal = getPortal()
+      // Measured in both dock states: the button stays mounted while the
+      // dock is open, so it keeps its place beside the search button too.
+      const anchor = useTerminalLauncherAnchor(true)
+      const launcherRef = useRef(null)
+
+      // Ctrl/⌘+Shift+M toggles the dock from anywhere, in the capture phase
+      // and before xterm or the page can turn it into input. A native modal
+      // dialog stacked above everything keeps its own keys.
+      useEffect(() => {
+        const onKeyDown = (event) => {
+          if (event.defaultPrevented || event.repeat || event.isComposing) return
+          const chord = event.code === 'KeyM' && event.shiftKey
+            && (event.metaKey || event.ctrlKey) && !event.altKey
+            && !(event.metaKey && event.ctrlKey)
+          if (!chord) return
+          const target = event.target
+          if (target instanceof Element && target.closest('[role="dialog"][aria-modal="true"]') !== null) return
+          event.preventDefault()
+          event.stopPropagation()
+          if (!open) {
+            terminal.open()
+            return
+          }
+          // Minimizing hides whatever in the dock had focus; the launcher takes it back.
+          if (target instanceof Element && target.closest('.wsm-terminalDock') !== null) {
+            launcherFocus.pending = true
+          }
+          terminal.minimize()
+        }
+        window.addEventListener('keydown', onKeyDown, true)
+        return () => { window.removeEventListener('keydown', onKeyDown, true) }
+      }, [open, terminal, launcherFocus])
+
+      // Minimizing hid the focused element; hand focus to the launcher once
+      // it has been re-measured beside the search box.
+      useEffect(() => {
+        if (open) {
+          launcherFocus.pending = false
+          return
+        }
+        if (anchor === null || !launcherFocus.pending) return
+        launcherFocus.pending = false
+        launcherRef.current?.focus({ preventScroll: true })
+      }, [open, anchor, launcherFocus])
+
+      // The open dock turns the button into a pressed toggle. The count is
+      // unread tabs, never the total tab count; read tabs stay out of it.
+      const unreadCount = state.unreadCount
+      const launcherState = state.tabs.some(tab => tab.state === 'failed') ? 'failed'
+        : state.tabs.some(tab => tab.state === 'running') ? 'running' : null
+      const launcherLabel = open
+        ? t('terminal.minimize')
+        : unreadCount === 0
+          ? t('terminal.open')
+          : t('terminal.openCount', { count: unreadCount })
+      if (anchor === null) return null
+      const launcher = h('button', {
+        key: 'launcher',
+        type: 'button',
+        className: 'wsm-terminalLauncher',
+        ref: launcherRef,
+        'data-state': launcherState ?? undefined,
+        'data-open': open ? 'true' : 'false',
+        'aria-label': launcherLabel,
+        title: launcherLabel,
+        'aria-keyshortcuts': 'Control+Shift+M Meta+Shift+M',
+        style: { left: `${anchor.left}px`, top: `${anchor.top}px` },
+        onClick: () => {
+          if (!open) {
+            terminal.open()
+            return
+          }
+          // Minimizing from the pressed toggle hands focus straight back to
+          // it, the same hand-off the chord and the dock's own button use.
+          launcherFocus.pending = true
+          terminal.minimize()
+        },
+      }, [
+        h(IconTerminalOutlineRegular, { key: 'icon', size: 14, 'aria-hidden': 'true' }),
+        unreadCount === 0 ? null : h('span', {
+          key: 'count',
+          className: 'wsm-terminalLauncherCount',
+          'aria-hidden': 'true',
+        }, unreadCount > 99 ? '99+' : String(unreadCount)),
+      ])
+      return Portal === null ? launcher : h(Portal, null, launcher)
+    }
+
+    /**
+     * The terminal dock: the application-wide bottom panel in the frame's
+     * shell.bottom seat, shown while open and hidden by CSS when minimized so
+     * xterm instances and their scrollback survive (the frame's bottom row
+     * then reserves no space). It is root-scoped, so it never remounts on a
+     * Session switch, and everything above it stays usable while it is open.
+     * Its xterm renderer is a lazy package chunk, loaded on first open.
+     */
+    function TerminalDock(props) {
+      const {
+        useTerminal, terminal, loadTerminalChunk, notify, launcherFocus, t,
+      } = props
+      const state = useTerminal(value => value)
+      const open = state.open === true
+      const getTheme = typeof props.useTheme === 'function' ? props.useTheme : () => null
+      const theme = getTheme(value => value)
+      const dockRef = useRef(null)
+      const { height, max, resize } = useTerminalDockHeight(open)
+      const heightRef = useRef(height)
+      heightRef.current = height
+      const [dragging, setDragging] = useState(false)
+      const [chunk, setChunk] = useState(null)
+      const [chunkState, setChunkState] = useState('idle')
+      const [attempt, setAttempt] = useState(0)
+      const [creating, setCreating] = useState(false)
+      const wasOpenRef = useRef(open)
+      const autoFocusRef = useRef(false)
+      const creatingRef = useRef(false)
+      const tabBaseId = useId()
+      const titleId = useId()
+      const bodyId = useId()
+      const reconnecting = state.reconnecting ?? []
+
+      useEffect(() => {
+        if (!open || chunk !== null) return undefined
+        let cancelled = false
+        setChunkState('loading')
+        Promise.resolve().then(() => loadTerminalChunk()).then(value => {
+          if (cancelled) return
+          installTerminalStyle(value.css)
+          setChunk(value)
+          setChunkState('ready')
+        }, () => {
+          if (!cancelled) setChunkState('error')
+        })
+        return () => { cancelled = true }
+      }, [open, chunk, attempt, loadTerminalChunk])
+
+      // Opening moves focus into the dock: a running pane's xterm takes focus
+      // once it is mounted, but an empty or exited tab would otherwise leave
+      // focus nowhere (the launcher that was clicked is gone). Only a real
+      // closed→open transition counts, never the mount itself.
+      useLayoutEffect(() => {
+        const wasOpen = wasOpenRef.current
+        wasOpenRef.current = open
+        if (!open || wasOpen) return undefined
+        autoFocusRef.current = true
+        const frame = window.requestAnimationFrame(() => {
+          const dock = dockRef.current
+          if (dock === null || dock.contains(document.activeElement)) return
+          const target = dock.querySelector('[role="tab"][aria-selected="true"]')
+            ?? dock.querySelector('.wsm-terminalNew:not([disabled])')
+            ?? dock
+          target?.focus({ preventScroll: true })
+        })
+        return () => { window.cancelAnimationFrame(frame) }
+      }, [open])
+
+      // Escape minimizes while focus is on the dock's own controls. Inside the
+      // xterm screen Escape belongs to the shell (vim, less…). Captured before
+      // xterm or the page can turn it into input.
+      useEffect(() => {
+        if (!open) return undefined
+        const onKeyDown = (event) => {
+          if (event.defaultPrevented || event.repeat || event.isComposing) return
+          if (event.key !== 'Escape') return
+          if (event.shiftKey || event.ctrlKey || event.altKey || event.metaKey) return
+          const target = event.target
+          const dock = dockRef.current
+          if (!(target instanceof Element) || dock === null || !dock.contains(target)) return
+          if (target.closest('.xterm') !== null) return
+          event.preventDefault()
+          event.stopPropagation()
+          launcherFocus.pending = true
+          terminal.minimize()
+        }
+        window.addEventListener('keydown', onKeyDown, true)
+        return () => { window.removeEventListener('keydown', onKeyDown, true) }
+      }, [open, terminal, launcherFocus])
+
+      /** Hide the dock; when it held focus, the launcher takes it back. */
+      const minimizeFromDock = () => {
+        const dock = dockRef.current
+        if (dock !== null && dock.contains(document.activeElement)) launcherFocus.pending = true
+        terminal.minimize()
+      }
+
+      // Dragging the top edge resizes the body. Window listeners keep the drag
+      // alive when the pointer leaves the handle; the height is remembered
+      // only when the drag ends.
+      const onResizerPointerDown = (event) => {
+        if (event.button !== 0) return
+        event.preventDefault()
+        event.currentTarget.focus?.({ preventScroll: true })
+        const startY = event.clientY
+        const startHeight = heightRef.current
+        let applied = startHeight
+        // The pointer soon leaves the 8px handle; keep the resize cursor and
+        // stop the transcript selecting text under it.
+        const { cursor, userSelect } = document.body.style
+        document.body.style.cursor = 'row-resize'
+        document.body.style.userSelect = 'none'
+        setDragging(true)
+        const move = (moved) => { applied = resize(startHeight + (startY - moved.clientY)) }
+        const finish = () => {
+          window.removeEventListener('pointermove', move)
+          window.removeEventListener('pointerup', finish)
+          window.removeEventListener('pointercancel', finish)
+          document.body.style.cursor = cursor
+          document.body.style.userSelect = userSelect
+          setDragging(false)
+          rememberTerminalHeight(applied)
+        }
+        window.addEventListener('pointermove', move)
+        window.addEventListener('pointerup', finish)
+        window.addEventListener('pointercancel', finish)
+      }
+
+      // The handle is a focusable separator: ↑/↓ step, Home/End take it to
+      // the smallest and tallest the conversation allows.
+      const onResizerKeyDown = (event) => {
+        let next
+        if (event.key === 'ArrowUp') next = height + TERMINAL_DOCK_KEY_STEP
+        else if (event.key === 'ArrowDown') next = height - TERMINAL_DOCK_KEY_STEP
+        else if (event.key === 'Home') next = TERMINAL_DOCK_MIN_HEIGHT
+        else if (event.key === 'End') next = Number.POSITIVE_INFINITY
+        else return
+        event.preventDefault()
+        event.stopPropagation()
+        rememberTerminalHeight(resize(next))
+      }
+
+      const createTab = async () => {
+        if (creatingRef.current) return
+        creatingRef.current = true
+        setCreating(true)
+        // The new pane mounts while visible; it takes focus like a tab the
+        // person just opened.
+        autoFocusRef.current = true
+        try {
+          await terminal.create({
+            title: terminalTabTitle(state.tabs, t('terminal.defaultTitle')),
+          })
+        } catch (caught) {
+          if (caught?.code === 'terminal/unavailable'
+            || caught?.code === 'terminal-unavailable' || caught?.code === 'route-missing') {
+            notify(t('terminal.unavailable'))
+            return
+          }
+          if (caught?.code === 'terminal/limit') {
+            notify(t('terminal.limit'))
+            return
+          }
+          const message = caught instanceof Error ? caught.message : String(caught)
+          notify(`${t('terminal.openError')} — ${message}`)
+        } finally {
+          creatingRef.current = false
+          setCreating(false)
+        }
+      }
+
+      const closeTab = async (id) => {
+        const wasActive = id === state.activeId
+        try {
+          await terminal.close(id)
+        } catch (caught) {
+          const message = caught instanceof Error ? caught.message : String(caught)
+          notify(`${t('terminal.closeError')} — ${message}`)
+          return
+        }
+        // The close button and the focused xterm unmount with the tab; put
+        // focus on the neighbour the store just selected so keyboard users are
+        // not dropped onto the document body.
+        if (wasActive && open) {
+          window.requestAnimationFrame(() => {
+            const dock = dockRef.current
+            if (dock === null) return
+            const selected = dock.querySelector('[role="tab"][aria-selected="true"]')
+            const pane = dock.querySelector('.wsm-terminalPane[data-active="true"] textarea')
+            const target = pane ?? selected
+              ?? dock.querySelector('.wsm-terminalNew:not([disabled])')
+              ?? dock.querySelector('.wsm-terminalEmpty button')
+              ?? dock
+            target?.focus?.({ preventScroll: true })
+          })
+        }
+      }
+
+      const onTabKeyDown = (event, index) => {
+        if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight'
+          && event.key !== 'Home' && event.key !== 'End') return
+        if (state.tabs.length === 0) return
+        event.preventDefault()
+        let next = index
+        if (event.key === 'ArrowLeft') next = (index - 1 + state.tabs.length) % state.tabs.length
+        else if (event.key === 'ArrowRight') next = (index + 1) % state.tabs.length
+        else if (event.key === 'Home') next = 0
+        else next = state.tabs.length - 1
+        const id = state.tabs[next].id
+        terminal.activate(id)
+        const list = event.currentTarget.closest('[role="tablist"]')
+        const labels = list === null ? [] : [...list.querySelectorAll('[role="tab"]')]
+        labels[next]?.focus()
+      }
+
+      const activeTab = state.tabs.find(tab => tab.id === state.activeId) ?? null
+      const errorText = state.error === null ? ''
+        : (state.error.code === 'terminal-unavailable' || state.error.code === 'terminal/unavailable'
+          ? t('terminal.unavailable')
+          : `${t('terminal.openError')} — ${state.error.message}`)
+
+      let status = ''
+      if (state.starting > 0) status = t('terminal.starting')
+      else if (activeTab !== null) {
+        if (activeTab.state === 'running' && reconnecting.includes(activeTab.id)) status = t('terminal.reconnecting')
+        else if (activeTab.state === 'running') status = t('terminal.tabRunning')
+        else if (activeTab.state === 'failed') {
+          status = activeTab.error ? `${t('terminal.tabFailed')} — ${activeTab.error}` : t('terminal.tabFailed')
+        } else if (activeTab.signal !== null && activeTab.signal !== undefined) {
+          status = t('terminal.exitedSignal', { signal: activeTab.signal })
+        } else if (typeof activeTab.exitCode === 'number') {
+          status = t('terminal.exited', { code: activeTab.exitCode })
+        } else {
+          status = t('terminal.tabExited')
+        }
+      }
+
+      let bodyContent
+      if (chunkState === 'error') {
+        bodyContent = h('div', { className: 'wsm-terminalLoading', role: 'alert' }, [
+          h('div', { key: 'text' }, t('terminal.loadingError')),
+          h(Button, {
+            key: 'retry',
+            variant: 'outline',
+            onClick: () => {
+              autoFocusRef.current = true
+              setAttempt(value => value + 1)
+            },
+          }, t('terminal.retry')),
+        ])
+      } else if (chunk === null) {
+        bodyContent = h('div', { className: 'wsm-terminalLoading', role: 'status' }, t('terminal.loading'))
+      } else if (state.tabs.length === 0) {
+        if (state.starting > 0) {
+          bodyContent = h('div', { className: 'wsm-terminalLoading', role: 'status' }, t('terminal.starting'))
+        } else if (state.syncing) {
+          bodyContent = h('div', { className: 'wsm-terminalLoading', role: 'status' }, t('terminal.loading'))
+        } else if (state.error !== null) {
+          bodyContent = h('div', { className: 'wsm-terminalLoading', role: 'alert' }, [
+            h('div', { key: 'text' }, errorText),
+            h(Button, {
+              key: 'retry',
+              variant: 'outline',
+              onClick: () => { terminal.open() },
+            }, t('terminal.retry')),
+          ])
+        } else {
+          bodyContent = h('div', { className: 'wsm-terminalEmpty' }, [
+            h('div', { key: 'title', className: 'wsm-terminalEmptyTitle' }, t('terminal.empty')),
+            h('div', { key: 'hint' }, t('terminal.emptyHint')),
+            h(Button, {
+              key: 'new',
+              variant: 'outline',
+              disabled: creating,
+              onClick: () => { void createTab() },
+            }, t('terminal.new')),
+          ])
+        }
+      } else {
+        bodyContent = state.tabs.map(tab => h(TerminalPane, {
+          key: tab.id,
+          chunk,
+          tab,
+          active: tab.id === state.activeId,
+          visible: open && tab.id === state.activeId,
+          autoFocus: autoFocusRef.current,
+          theme,
+          terminal,
+          notify,
+          t,
+          panelId: `${tabBaseId}-panel-${tab.id}`,
+          labelId: `${tabBaseId}-tab-${tab.id}`,
+        }))
+      }
+
+      const header = h('header', { className: 'wsm-terminalHeader' }, [
+        h('div', { key: 'brand', className: 'wsm-terminalBrand' }, [
+          h(IconTerminalOutlineRegular, { key: 'icon', size: 14, 'aria-hidden': 'true' }),
+          h('span', { key: 'title', id: titleId, className: 'wsm-visuallyHidden' }, t('terminal.title')),
+        ]),
+        h('div', {
+          key: 'tabs',
+          className: 'wsm-terminalTabs',
+          role: 'tablist',
+          'aria-labelledby': titleId,
+        }, state.tabs.map((tab, index) => {
+          const active = tab.id === state.activeId
+          const tabLabel = `${tab.title} — ${tab.state === 'running'
+            ? t('terminal.tabStateRunning')
+            : tab.state === 'failed' ? t('terminal.tabStateFailed') : t('terminal.tabStateExited')}`
+          return h('div', {
+            key: tab.id,
+            className: 'wsm-terminalTab',
+            role: 'presentation',
+            'data-active': active ? 'true' : 'false',
+          }, [
+            h('span', {
+              key: 'state',
+              className: 'wsm-terminalTabState',
+              'data-state': tab.state,
+              'aria-hidden': 'true',
+            }),
+            h('button', {
+              key: 'label',
+              type: 'button',
+              role: 'tab',
+              id: `${tabBaseId}-tab-${tab.id}`,
+              className: 'wsm-terminalTabLabel',
+              'aria-selected': active ? 'true' : 'false',
+              'aria-controls': `${tabBaseId}-panel-${tab.id}`,
+              'aria-label': tabLabel,
+              tabIndex: active ? 0 : -1,
+              onClick: () => { terminal.activate(tab.id) },
+              onKeyDown: event => { onTabKeyDown(event, index) },
+            }, tab.title),
+            h('button', {
+              key: 'close',
+              type: 'button',
+              className: 'wsm-terminalIconBtn',
+              'aria-label': t('terminal.closeTabNamed', { name: tab.title }),
+              title: t('terminal.closeTabNamed', { name: tab.title }),
+              onClick: () => { void closeTab(tab.id) },
+              onKeyDown: event => { onTabKeyDown(event, index) },
+            }, h(IconCloseOutlineRegular, { size: 12, 'aria-hidden': 'true' })),
+          ])
+        })),
+        h('button', {
+          key: 'new',
+          type: 'button',
+          className: 'wsm-terminalNew',
+          'aria-label': t('terminal.newTab'),
+          title: t('terminal.newTab'),
+          disabled: chunk === null || creating,
+          onClick: () => { void createTab() },
+        }, h(IconPlusOutlineRegular, { size: 14, 'aria-hidden': 'true' })),
+        h('div', {
+          key: 'status',
+          className: 'wsm-terminalStatus',
+          'data-state': activeTab?.state ?? 'none',
+          role: 'status',
+          'aria-live': 'polite',
+        }, status),
+        h('button', {
+          key: 'minimize',
+          type: 'button',
+          className: 'wsm-terminalMinimize',
+          title: t('terminal.minimizeShortcut'),
+          'aria-keyshortcuts': 'Control+Shift+M Meta+Shift+M',
+          onClick: minimizeFromDock,
+        }, [
+          h(IconChevronDownOutlineRegular, { key: 'icon', size: 14, 'aria-hidden': 'true' }),
+          h('span', { key: 'label' }, t('terminal.minimize')),
+        ]),
+      ])
+
+      // The shell.bottom seat itself is re-shaped by the stylesheet (its row
+      // starts at the centre column and the sidebar column runs to the
+      // window floor), so the panel simply fills the seat.
+      return h('section', {
+        className: 'wsm-terminalDock',
+        'data-open': open ? 'true' : 'false',
+        'data-dragging': dragging ? 'true' : 'false',
+        ref: dockRef,
+        tabIndex: -1,
+        role: 'region',
+        'aria-labelledby': titleId,
+        style: { '--wsm-terminal-height': `${height}px` },
+      }, [
+        // The top edge is the height handle: a focusable separator, so
+        // ↑/↓ resize from the keyboard as well.
+        h('div', {
+          key: 'resizer',
+          className: 'wsm-terminalResizer',
+          role: 'separator',
+          'aria-orientation': 'horizontal',
+          'aria-label': t('terminal.resize'),
+          'aria-controls': bodyId,
+          'aria-valuemin': TERMINAL_DOCK_MIN_HEIGHT,
+          'aria-valuemax': Number.isFinite(max) ? max : undefined,
+          'aria-valuenow': height,
+          'aria-valuetext': t('terminal.resizeValue', { height }),
+          title: t('terminal.resizeHint'),
+          'data-dragging': dragging ? 'true' : 'false',
+          tabIndex: 0,
+          onPointerDown: onResizerPointerDown,
+          onKeyDown: onResizerKeyDown,
+        }),
+        header,
+        h('div', { key: 'body', className: 'wsm-terminalBody', id: bodyId }, bodyContent),
+      ])
     }
 
     /**
@@ -722,6 +2488,18 @@ window.__ModuleLoader__.load({
     function hasExecutions(state, workspaceId, groupId) {
      return executionsOf(state, workspaceId, groupId).length > 0
    }
+
+    /**
+     * Icon key of the Workspace menu's project-persistence row. The row
+     * carries a green status light while this Workspace's records live in
+     * the project and a gray one otherwise, so the current setting reads at
+     * a glance in every grouping mode.
+     * @param {boolean} projectBacked - whether the records live in the project.
+     * @returns {string} the `contextMenu.icon` slot key to render.
+     */
+    function persistenceIconKey(projectBacked) {
+      return projectBacked ? 'workspace-magic.persist-on' : 'workspace-magic.persist-off'
+    }
 
     /**
      * Child rows of the "Run ▸" submenu: one row per execution, named after
@@ -787,12 +2565,20 @@ window.__ModuleLoader__.load({
       let onReady
       /** Publish one Host response as the current document. */
       const publish = (value) => {
+        // The Host answers with an array of project-backed Workspace ids
+        // (`store.projectWorkspaces()`); the menu reads the snapshot as a
+        // `workspaceId → true` table, so normalise the payload here. Accept
+        // both shapes so a stale Host keeps working during hot reloads.
+        const raw = value.persistence
+        const persistence = Array.isArray(raw)
+          ? Object.fromEntries(raw.map(id => [id, true]))
+          : (raw ?? {})
         store.set({
           status: 'ready',
           groups: value.groups ?? [],
           executions: value.executions ?? [],
-          // Workspace id → project-persistence checkbox. Absent means off.
-          persistence: value.persistence ?? {},
+          // Workspace id → project-persistence flag. Absent means off.
+          persistence,
           projectDirectory: value.projectDirectory ?? '.dsh/dsh-workspace-magic/',
           platform: typeof value.platform === 'string' ? value.platform : undefined,
           message: '',
@@ -872,11 +2658,60 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * A displayed path whose tail stays visible when it is too long for its
+     * box. The path keeps normal LTR reading order inside a <bdi>; the wrapper
+     * is RTL only so CSS puts the ellipsis on the left edge and the right end
+     * of the path (the file or directory being looked at) stays on screen.
+     */
+    function PathText({ as = 'span', className, text, title, ...props }) {
+      const value = text ?? ''
+      return h(as, {
+        ...props,
+        className: className === undefined ? 'wsm-pathText' : `${className} wsm-pathText`,
+        title: title ?? value,
+      }, h('bdi', { dir: 'ltr' }, value))
+    }
+
+    /**
+     * A single-line path input. LTR preserves the path's order and right
+     * alignment shows its tail; when the input is not focused, pin the native
+     * scroll position to the end so an overlong value never shows its head.
+     */
+    function PathInput({ className, value, onBlur, ...props }) {
+      const ref = useRef(null)
+      useLayoutEffect(() => {
+        const node = ref.current
+        if (node !== null && document.activeElement !== node) node.scrollLeft = node.scrollWidth
+      }, [value])
+      const pinEnd = () => {
+        const node = ref.current
+        if (node !== null) node.scrollLeft = node.scrollWidth
+      }
+      const pinEndAfterBlur = () => {
+        // The browser resets the scroll position after the blur event itself,
+        // so pin it once the field has really lost focus.
+        setTimeout(pinEnd, 0)
+      }
+      return h('input', {
+        ...props,
+        ref,
+        className: className === undefined ? 'wsm-pathField' : `${className} wsm-pathField`,
+        type: 'text',
+        value,
+        onBlur: (event) => {
+          onBlur?.(event)
+          pinEndAfterBlur()
+        },
+      })
+    }
+
+    /**
      * The directory field shared by the create and edit group dialogs: a
      * free-text input with a Browse button that opens the same directory
-     * browser the execution editor uses.
+     * browser the execution editor uses. `workspaceId` lets the Host open
+     * the browser at a directory the group stored relative to its Workspace.
      */
-    function GroupDirectoryField({ id, value, onChange, t, browse, renderFactorySlot }) {
+    function GroupDirectoryField({ id, value, onChange, t, browse, renderFactorySlot, workspaceId }) {
       const [browserOpen, setBrowserOpen] = useState(false)
       const [listing, setListing] = useState(null)
       const [loading, setLoading] = useState(false)
@@ -890,7 +2725,7 @@ window.__ModuleLoader__.load({
         setLoading(true)
         setError('')
         try {
-          setListing(await browse.directoryList(path))
+          setListing(await browse.directoryList(path, workspaceId))
         } catch (cause) {
           setError(cause instanceof Error ? cause.message : String(cause))
         } finally {
@@ -901,8 +2736,8 @@ window.__ModuleLoader__.load({
         ? listing.crumbs[listing.crumbs.length - 2]
         : undefined
       const listDirectoryForDialog = useCallback((path) => browse.directoryList(
-        path === undefined ? startRef.current : path,
-      ), [browse])
+        path === undefined ? startRef.current : path, workspaceId,
+      ), [browse, workspaceId])
       const createDirectoryForDialog = useCallback((path, name) => browse.directoryCreate(path, name), [browse])
       const openDirectoryBrowser = () => {
         if (typeof browse?.directoryList !== 'function') {
@@ -943,7 +2778,7 @@ window.__ModuleLoader__.load({
             }, t('exec.browse.pick')),
           ],
         }, h('div', { className: 'wsm-form' }, [
-          h('div', { key: 'path', className: 'wsm-hint wsm-break' }, listing?.path ?? value),
+          h(PathText, { key: 'path', as: 'div', className: 'wsm-hint', text: listing?.path ?? value }),
           error === ''
             ? null
             : h('div', { key: 'error', className: 'wsm-fieldError', role: 'alert' },
@@ -985,11 +2820,10 @@ window.__ModuleLoader__.load({
       return h('div', { className: 'wsm-field' }, [
         h('label', { key: 'label', className: 'wsm-fieldLabel', htmlFor: id }, t('directory.label')),
         h('div', { key: 'row', className: 'wsm-cwdRow' }, [
-          h('input', {
+          h(PathInput, {
             key: 'input',
             id,
             className: 'wsm-input',
-            type: 'text',
             value,
             spellCheck: false,
             autoComplete: 'off',
@@ -1193,6 +3027,7 @@ window.__ModuleLoader__.load({
             t,
             browse,
             renderFactorySlot,
+            workspaceId: targetGroup.workspaceId,
           }),
           h('div', { key: 'prompt', className: 'wsm-field' }, [
             h('label', { key: 'label', className: 'wsm-fieldLabel', htmlFor: 'wsm-prompt-field' }, t('prompt.label')),
@@ -1206,7 +3041,6 @@ window.__ModuleLoader__.load({
               spellCheck: false,
               onChange: (event) => { setPrompt(event.target.value) },
             }),
-            h('div', { key: 'hint', className: 'wsm-hint' }, t('create.prompt.saveHint')),
           ]),
         ]))
       }
@@ -1242,6 +3076,7 @@ window.__ModuleLoader__.load({
           t,
           browse,
           renderFactorySlot,
+          workspaceId: request.workspaceId,
         }),
         h('div', { key: 'prompt', className: 'wsm-field' }, [
           h('label', { key: 'label', className: 'wsm-fieldLabel', htmlFor: 'wsm-create-prompt' }, t('create.prompt')),
@@ -1255,8 +3090,6 @@ window.__ModuleLoader__.load({
             spellCheck: false,
             onChange: (event) => { setPrompt(event.target.value) },
           }),
-          // The prompt is optional; say so where the field is, not only in docs.
-          h('div', { key: 'hint', className: 'wsm-hint' }, t('create.prompt.saveHint')),
         ]),
       ]))
     }
@@ -1498,7 +3331,7 @@ window.__ModuleLoader__.load({
             }, t('exec.browse.pick')),
           ],
         }, h('div', { className: 'wsm-form' }, [
-          h('div', { key: 'path', className: 'wsm-hint wsm-break' }, listing?.path ?? value.cwd),
+          h(PathText, { key: 'path', as: 'div', className: 'wsm-hint', text: listing?.path ?? value.cwd }),
           browseError === ''
             ? null
             : h('div', { key: 'error', className: 'wsm-fieldError', role: 'alert' }, t('exec.browse.error', { message: browseError })),
@@ -1585,11 +3418,10 @@ window.__ModuleLoader__.load({
         h('div', { key: 'cwd', className: 'wsm-field wsm-cwdField' }, [
           h('label', { key: 'label', className: 'wsm-fieldLabel', htmlFor: fieldId('cwd') }, t('exec.cwd')),
           h('div', { key: 'row', className: 'wsm-cwdRow' }, [
-            h('input', {
+            h(PathInput, {
               key: 'input',
               id: fieldId('cwd'),
               className: 'wsm-input',
-              type: 'text',
               value: value.cwd,
               spellCheck: false,
               autoComplete: 'off',
@@ -1620,9 +3452,8 @@ window.__ModuleLoader__.load({
             key: mode,
             value: mode,
           }, t(mode === 'background' ? 'exec.mode.background' : 'exec.mode.terminal')))),
-          value.mode === 'background'
-            ? h('div', { key: 'hint', className: 'wsm-hint' }, t('exec.mode.backgroundHint'))
-            : null,
+          h('div', { key: 'hint', className: 'wsm-hint' },
+            t(value.mode === 'background' ? 'exec.mode.backgroundHint' : 'exec.mode.foregroundHint')),
         ]),
         directoryBrowser,
         filePickerOpen
@@ -1650,10 +3481,9 @@ window.__ModuleLoader__.load({
           }, h('div', { className: 'wsm-form' }, [
             editingFilePath
               ? h('div', { key: 'pathEdit', className: 'wsm-pathRow' }, [
-                h('input', {
+                h(PathInput, {
                   key: 'input',
                   className: 'wsm-input wsm-mono wsm-pathInput',
-                  type: 'text',
                   value: filePathDraft,
                   spellCheck: false,
                   autoComplete: 'off',
@@ -1682,14 +3512,16 @@ window.__ModuleLoader__.load({
                   onClick: () => { void applyFilePath() },
                 }, t('exec.insertFile.pathGo')),
               ])
-              : h('button', {
+              : h(PathText, {
                 key: 'path',
+                as: 'button',
                 type: 'button',
-                className: 'wsm-pathButton wsm-hint wsm-break',
+                className: 'wsm-pathButton wsm-hint',
+                text: fileListing?.path ?? value.cwd,
                 title: t('exec.insertFile.pathEditTitle'),
                 'aria-label': t('exec.insertFile.pathEditTitle'),
                 onClick: startEditingFilePath,
-              }, fileListing?.path ?? value.cwd),
+              }),
             filePathError === ''
               ? null
               : h('div', { key: 'pathError', className: 'wsm-fieldError', role: 'alert' }, filePathError),
@@ -1751,7 +3583,10 @@ window.__ModuleLoader__.load({
             ]),
             fileSelected === null
               ? null
-              : h('div', { key: 'selected', className: 'wsm-hint wsm-break' }, t('exec.insertFile.selected', { path: fileSelected })),
+              : h('div', { key: 'selected', className: 'wsm-selectedPath wsm-hint' }, [
+                h('span', { key: 'label', className: 'wsm-selectedLabel' }, t('exec.insertFile.selectedPrefix')),
+                h(PathText, { key: 'path', text: fileSelected }),
+              ]),
           ]))
           : null,
       ]
@@ -1921,7 +3756,7 @@ window.__ModuleLoader__.load({
                 execution.groupId === undefined
                   ? null
                   : h('span', { key: 'group', className: 'wsm-execBadge' }, groupPathOf(execution.groupId)),
-                h('span', { key: 'cwd', className: 'wsm-execCwd', title: execution.cwd, 'data-align': 'right' }, execution.cwd),
+                h(PathText, { key: 'cwd', className: 'wsm-execCwd', text: execution.cwd, 'data-align': 'right' }),
               ]),
               h('div', { key: 'command', className: 'wsm-execCommand', title: execution.command }, execution.command),
             ]),
@@ -2040,6 +3875,44 @@ window.__ModuleLoader__.load({
       return h('span', { className: 'wsm-topicTime', 'aria-hidden': 'true' }, label)
     }
 
+    const TOPIC_INDICATOR_PRIORITY = { running: 1, unread: 2, failed: 3, critical: 4 }
+
+    /**
+     * A Session's sole status light. Attention states win: a critical
+     * migration-required format is red, an unread execution error is yellow,
+     * and an unread completion is green. A running Session with no attention
+     * state shows the spinning "ongoing" glyph so the user can see at a
+     * glance which rows are still working. Read, idle Sessions show nothing.
+     * @returns {'critical'|'failed'|'unread'|'running'|null}
+     */
+    function topicSessionIndicator(row) {
+      if (row.critical) return 'critical'
+      if (row.unread && row.failed) return 'failed'
+      if (row.unread) return 'unread'
+      if (row.running) return 'running'
+      return null
+    }
+
+    /** Highest-priority light hidden inside a folded group's subtree. */
+    function strongestTopicIndicator(indicators) {
+      let strongest = null
+      for (const indicator of indicators) {
+        if ((TOPIC_INDICATOR_PRIORITY[indicator] ?? 0) > (TOPIC_INDICATOR_PRIORITY[strongest] ?? 0)) {
+          strongest = indicator
+        }
+      }
+      return strongest
+    }
+
+    /** StateDot color and localized accessible label for one Session light. */
+    function topicSessionStatus(indicator, t) {
+      if (indicator === 'critical') return { state: 'error', label: t('topic.status.critical') }
+      if (indicator === 'failed') return { state: 'warning', label: t('topic.status.failed') }
+      if (indicator === 'unread') return { state: 'done', label: t('topic.status.unread') }
+      if (indicator === 'running') return { state: 'ongoing', label: t('topic.status.running') }
+      return null
+    }
+
     /**
      * Show the blank rows plus the first `watermark` non-blank rows, in list
      * order — the shipped browser's folding rule.
@@ -2077,21 +3950,47 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * Rows a folded list keeps, in list order. Every active row survives the
-     * fold; a list with no active row keeps its leading TOPIC_SESSION_FOLD_KEEP
-     * inactive rows instead of folding to nothing, so a group whose Sessions
-     * are all idle never disappears from the sidebar. Blank drafts are never
-     * folded and are passed through untouched.
+     * Rows a folded list keeps, in list order, consuming one tree-wide keep
+     * budget. The first TOPIC_SESSION_FOLD_KEEP real Session rows count whether
+     * active or inactive; active rows beyond those positions also survive.
+     * Blank drafts neither fold nor consume the budget. The caller invokes this
+     * for every list in display order, including expanded lists: their first
+     * two real rows are visible too, because the ordinary watermark is at least
+     * five. One Session must never consume the budget twice in separate lists.
      */
-    function keptFoldedRows(sessionIds, foldsAway, isBlank) {
-      const active = sessionIds.filter(sessionId => !isBlank(sessionId) && !foldsAway(sessionId))
-      const keepInactive = active.length === 0 ? TOPIC_SESSION_FOLD_KEEP : 0
-      const kept = new Set(active)
+    function keptFoldedRows(sessionIds, foldsAway, isBlank, globalKeep) {
+      const kept = new Set()
       for (const sessionId of sessionIds) {
-        if (kept.size >= active.length + keepInactive) break
-        if (!isBlank(sessionId) && foldsAway(sessionId)) kept.add(sessionId)
+        if (isBlank(sessionId)) continue
+        if (globalKeep.remaining > 0 || !foldsAway(sessionId)) kept.add(sessionId)
+        if (globalKeep.remaining > 0) globalKeep.remaining -= 1
       }
       return kept
+    }
+
+    /**
+     * Latest update time for a Session row. The native list `updatedAt` only
+     * advances with the user's own prompts, so it misses assistant replies,
+     * tool calls and other AI-driven activity; `eventUpdatedAt` is the time of
+     * the newest committed Session event. The later of the two wins, so an old
+     * prompt never hides a fresh AI update. Missing values are ignored.
+     */
+    function latestSessionUpdate(summaryUpdatedAt, eventUpdatedAt) {
+      const values = [summaryUpdatedAt, eventUpdatedAt].filter(Number.isFinite)
+      return values.length === 0 ? undefined : Math.max(...values)
+    }
+
+    /**
+     * Recent Session updates are a hard guard for the inactive-row fold (the
+     * per-list "Show less" and its automatic scan), not merely an active sort
+     * hint: such a Session row stays visible when its list folds. The guard is
+     * row-level only — folding a whole group or Workspace is a container
+     * toggle and is never refused because of a recent Session inside it.
+     * Exactly ACTIVITY_WINDOW_MS after the latest update the guard expires.
+     * Missing timestamps do not invent a recent update.
+     */
+    function recentlyUpdated(updatedAt, now) {
+      return Number.isFinite(updatedAt) && now - updatedAt < ACTIVITY_WINDOW_MS
     }
 
     /**
@@ -2398,7 +4297,7 @@ window.__ModuleLoader__.load({
         anchor: ownRow,
         content: h('div', { className: 'wsm-topicHover' }, [
           h('div', { key: 'title', className: 'wsm-topicHoverTitle' }, workspace.title),
-          h('div', { key: 'path', className: 'wsm-topicHoverPath' }, abbreviateHomePath(workspace.path, home)),
+          h(PathText, { key: 'path', as: 'div', className: 'wsm-topicHoverPath', text: abbreviateHomePath(workspace.path, home) }),
           created === undefined ? null : h('div', { key: 'time', className: 'wsm-topicHoverTime' }, created),
         ]),
         openDelayMs: 800,
@@ -2419,15 +4318,7 @@ window.__ModuleLoader__.load({
       row, selected, dragging, onOpen, onDragStart, onDragEnd,
       getTriggerProps, toggleMenu, useOpener, now, t,
     }) {
-      const status = row.pending
-        ? { state: 'warning', label: t('topic.status.pending') }
-        : row.running
-          ? { state: 'ongoing', label: t('topic.status.running') }
-          : row.failed
-            ? { state: 'error', label: t('topic.status.failed') }
-            : row.unread
-              ? { state: 'done', label: t('topic.status.unread') }
-              : null
+      const status = topicSessionStatus(topicSessionIndicator(row), t)
       const draggable = row.blank !== true
       // The row's gesture and its menu button share one opener id, exactly
       // like the shipped Session row, so both mark the same open menu.
@@ -2516,13 +4407,13 @@ window.__ModuleLoader__.load({
     /**
      * One group row inside a Workspace section: folder glyph, name, and its
      * actions. Expanding toggles the group's persisted flag. While any
-     * active Session in the group's subtree is hidden behind its fold, the
-     * layer logo carries a small green badge at its top-right corner. When
+     * unread Session in the group's subtree is hidden behind its fold, the
+     * layer logo carries the subtree's strongest badge at its top-right. When
      * the group owns executions, the hover strip ends with a right-aligned
      * execution marker; a single click opens the group's executions submenu.
      */
     function TopicGroupRow({
-      group, expanded, containsCurrent, hasActive, dropActive, dropPosition, dragging,
+      group, expanded, containsCurrent, indicator, dropActive, dropPosition, dragging,
       onToggle, onNewSession, onDragStart, onDragEnd,
       onDragOverTarget, onDropSession, onDragOverGroup, onDropGroup, onDragLeave,
       getTriggerProps, menuOpener, useOpener,
@@ -2629,15 +4520,19 @@ window.__ModuleLoader__.load({
       }, [
         // Same cells as the Workspace row: a 16px icon slot that swaps to
         // the expand triangle on hover (one icon at a time, so the name
-        // never shifts), then the name. The activity badge rides inside the
+        // never shifts), then the name. The status badge rides inside the
         // icon slot so it shares the logo's hover swap.
         h('span', { key: 'icon', className: 'wsm-topicSlot wsm-topicGroupIcon' },
           [
             h(IconLayersOutlineRegular, { key: 'logo', size: 14 }),
-            hasActive
+            indicator !== null
               ? [
-                h('span', { key: 'badge', className: 'wsm-topicGroupBadge', 'aria-hidden': 'true' }),
-                h('span', { key: 'label', className: 'wsm-visuallyHidden' }, t('topic.groupActive')),
+                h('span', {
+                  key: 'badge', className: 'wsm-topicGroupBadge',
+                  'data-state': indicator, 'aria-hidden': 'true',
+                }),
+                h('span', { key: 'label', className: 'wsm-visuallyHidden' },
+                  t(`topic.group${indicator[0].toUpperCase()}${indicator.slice(1)}`)),
               ]
               : null,
           ]),
@@ -2818,6 +4713,8 @@ window.__ModuleLoader__.load({
         groups.store.getSnapshot,
       )
       const [now, setNow] = useState(() => Date.now())
+      /** sessionId → newest committed Session-event time, polled from the Host. */
+      const [sessionEventTimes, setSessionEventTimes] = useState({})
       /** Timestamp until which a Workspace click keeps the Session order fixed. */
       const [sortHoldUntil, setSortHoldUntil] = useState(0)
       const [collapsed, setCollapsed] = useState(() => new Set())
@@ -2925,12 +4822,20 @@ window.__ModuleLoader__.load({
        * are hidden with the subtree and return to their base fold on reopen.
        */
       const toggleCollapse = (id) => {
+        const willCollapse = !collapsed.has(id)
+        const nested = workspaceTree(workspaceItems)
+        const subtree = new Set([id])
+        for (const workspace of workspaceItems) {
+          if (nested.ancestorsOf(workspace.workspaceId).has(id)) subtree.add(workspace.workspaceId)
+        }
+        // The five-minute guard belongs to the inactive-row fold only: a
+        // Workspace is a container and folds regardless of recent Sessions
+        // inside it (they are hidden along with the rest of its contents).
         // Clicking a Workspace row must not let a late status/activity update
         // reshuffle the list under the pointer: freeze the current order for
-        // five seconds after the click.
+        // thirty seconds after the click.
         const holdUntil = Date.now() + WORKSPACE_CLICK_SORT_HOLD_MS
         setSortHoldUntil(previous => (previous > holdUntil ? previous : holdUntil))
-        const willCollapse = !collapsed.has(id)
         setCollapsed((previous) => {
           const next = new Set(previous)
           if (next.has(id)) next.delete(id)
@@ -2942,11 +4847,6 @@ window.__ModuleLoader__.load({
         // overflow watermarks and inactive folds. Re-opening keeps the
         // user's "show more".
         if (willCollapse) {
-          const nested = workspaceTree(workspaceItems)
-          const subtree = new Set([id])
-          for (const workspace of workspaceItems) {
-            if (nested.ancestorsOf(workspace.workspaceId).has(id)) subtree.add(workspace.workspaceId)
-          }
           for (const member of subtree) clearWatermarksForKey(member)
           setFoldedInactive((previous) => {
             const next = new Set()
@@ -3015,6 +4915,49 @@ window.__ModuleLoader__.load({
           return next
         })
       }
+      // Ask the Host for the newest committed event time of each listed
+      // Session: assistant messages, tool calls and subagent activity all move
+      // it, unlike the native `updatedAt` which only moves on user prompts.
+      // The Host answers immediately for known Sessions and primes cold ones
+      // lazily; a deployment without that operation simply keeps the native
+      // time (the catch below).
+      const liveSessionIds = Object.keys(byId)
+      const liveSessionIdsKey = liveSessionIds.join('\n')
+      const liveSessionIdsRef = useRef(liveSessionIds)
+      liveSessionIdsRef.current = liveSessionIds
+      useEffect(() => {
+        let cancelled = false
+        const refreshSessionActivity = async () => {
+          const sessionIds = liveSessionIdsRef.current
+          if (sessionIds.length === 0) return
+          try {
+            const value = await call('sessionActivity', { sessionIds })
+            if (cancelled || value === null || typeof value !== 'object') return
+            const times = value.times
+            if (times === null || typeof times !== 'object') return
+            setSessionEventTimes((previous) => {
+              let changed = false
+              const next = { ...previous }
+              for (const [sessionId, time] of Object.entries(times)) {
+                if (!Number.isFinite(time)) continue
+                if (Number.isFinite(next[sessionId]) && next[sessionId] >= time) continue
+                next[sessionId] = time
+                changed = true
+              }
+              return changed ? next : previous
+            })
+          } catch {
+            // No Host activity endpoint (older Host) or a transient request
+            // failure: recency keeps using the native Session summary time.
+          }
+        }
+        void refreshSessionActivity()
+        const timer = window.setInterval(() => { void refreshSessionActivity() }, SESSION_ACTIVITY_POLL_MS)
+        return () => {
+          cancelled = true
+          window.clearInterval(timer)
+        }
+      }, [liveSessionIdsKey])
       useEffect(() => {
         const timer = setInterval(() => { setNow(Date.now()) }, AUTO_FOLD_SCAN_MS)
         return () => { clearInterval(timer) }
@@ -3202,16 +5145,22 @@ window.__ModuleLoader__.load({
         }
         return count
       }
+      /** Latest update time: the later of native prompt time and newest session event. */
+      const effectiveUpdatedAt = (sessionId) => latestSessionUpdate(
+        byId[sessionId]?.updatedAt,
+        sessionEventTimes[sessionId],
+      )
       const isActiveSession = (sessionId) => {
         // The selected Session is active whatever its state is, so it stays
         // visible and leads its list in "Activity first" order.
         if (sessionId === currentId) return true
-        if (archivedSet.has(sessionId)) return false
         // A Session whose content was updated within the activity window is
-        // active regardless of its running / attention state; it only becomes
-        // foldable after ACTIVITY_WINDOW_MS has passed without an update.
-        const updatedAt = byId[sessionId]?.updatedAt
-        if (Number.isFinite(updatedAt) && now - updatedAt < ACTIVITY_WINDOW_MS) return true
+        // active regardless of its archived / running / attention state; it
+        // only becomes foldable after ACTIVITY_WINDOW_MS without an update.
+        // AI replies and other Session events advance `effectiveUpdatedAt`
+        // just like user prompts, so the newest update always wins.
+        if (recentlyUpdated(effectiveUpdatedAt(sessionId), now)) return true
+        if (archivedSet.has(sessionId)) return false
         const status = statusOf(sessionId)
         const running = status?.running ?? byId[sessionId]?.running
         return running === true
@@ -3230,7 +5179,22 @@ window.__ModuleLoader__.load({
           if (isActiveSession(sessionId)) ids.add(sessionId)
         }
         return ids
-      }, [statusMap, byId, list, archivedSet, currentId, now])
+      }, [statusMap, byId, list, archivedSet, currentId, now, sessionEventTimes])
+      // The indicator has its own narrow projection. Activity still controls
+      // ordering and folding above, but it never leaks into these lights.
+      const sessionIndicators = useMemo(() => {
+        const indicators = new Map()
+        for (const sessionId of Object.keys(byId)) {
+          const status = statusOf(sessionId)
+          indicators.set(sessionId, topicSessionIndicator({
+            unread: status?.completionUnread === true,
+            failed: status?.completionFailed === true,
+            critical: byId[sessionId]?.formatStatus === 'migration-required',
+            running: (status?.running ?? byId[sessionId]?.running) === true,
+          }))
+        }
+        return indicators
+      }, [statusMap, byId])
       const attentionIds = useMemo(() => {
         const ids = new Set(activeSessionIds)
         if (currentId !== undefined) ids.add(currentId)
@@ -3238,8 +5202,8 @@ window.__ModuleLoader__.load({
       }, [activeSessionIds, currentId])
       /** Newest-first with a stable tie-break, matching the shipped ordering. */
       const byUpdatedAt = (sessionIds) => [...sessionIds].sort((left, right) => {
-        const a = byId[left]?.updatedAt ?? 0
-        const b = byId[right]?.updatedAt ?? 0
+        const a = effectiveUpdatedAt(left) ?? 0
+        const b = effectiveUpdatedAt(right) ?? 0
         if (a !== b) return b - a
         return left < right ? -1 : left > right ? 1 : 0
       })
@@ -3292,15 +5256,16 @@ window.__ModuleLoader__.load({
         }
         return ordered
       }
+      /** The two-row minimum belongs to the entire tree, not to each list. */
+      const globalFoldKeep = { remaining: TOPIC_SESSION_FOLD_KEEP }
       /**
        * Render one group's Session list the way the shipped browser folds:
        * a watermark starts at five non-blank rows, rises to cover every
        * attention-bearing (and viewed) row, grows by five on each Show more,
        * and offers "Show less" whenever a visible row is not active.
-       * "Show less" folds every inactive row, not just the rows above the
-       * base watermark — but a list with no active row keeps its
-       * TOPIC_SESSION_FOLD_KEEP leading rows instead of folding to nothing,
-       * so an all-inactive group never disappears.
+        * Inactive folding always leaves at least TOPIC_SESSION_FOLD_KEEP real
+        * rows across the entire topic tree. Active and inactive rows share that
+        * global count; every other active row still survives wherever it is.
        */
       const foldSessions = (sessionIds, key) => {
         const visibleIds = orderTopicSessions(visibleTopicSessionIds(sessionIds), key)
@@ -3317,10 +5282,9 @@ window.__ModuleLoader__.load({
         const hasInactive = visibleIds.some(sessionId => !isBlank(sessionId) && foldsAway(sessionId))
         const folded = foldedInactive.has(key)
           || (hasInactive && !manualExpandedInactive.has(key))
-        // Which rows survive a fold: every active row, or — when there is
-        // none — the leading TOPIC_SESSION_FOLD_KEEP inactive rows, so a
-        // group without any active Session never folds to an empty body.
-        const kept = keptFoldedRows(visibleIds, foldsAway, isBlank)
+        // Consume the global quota in display order, even for an expanded list:
+        // its visible rows also count toward the tree-wide two-row minimum.
+        const kept = keptFoldedRows(visibleIds, foldsAway, isBlank, globalFoldKeep)
         let rows
         let hidden
         let watermark = baseline
@@ -3352,9 +5316,8 @@ window.__ModuleLoader__.load({
         if (!showsInactive && hidden.length === 0) return visibleSessions
         // "Show less" is offered whenever an inactive Session is visible: it
         // folds every inactive row, not just the rows above the base watermark.
-        // It is only offered while the list is unfolded: a folded list (no
-        // active Session, so only the TOPIC_SESSION_FOLD_KEEP survivors are
-        // visible) has nothing left to fold and offers only "Show N more".
+        // It is only offered while the list is unfolded. A folded list whose
+        // global keep quota was consumed elsewhere has no inactive row left.
         // "Show N more sessions" unfolds either the normal overflow or, after
         // "Show less", the inactive rows again; both sit side by side.
         const expanded = !folded && watermark > baseline
@@ -3435,11 +5398,11 @@ window.__ModuleLoader__.load({
           id: sessionId,
           title: summary.blank === true ? t('topic.draft') : (summary.title || summary.displayTitle),
           blank: summary.blank === true,
-          updatedAt: summary.updatedAt,
-          running: status?.running === true,
+          updatedAt: effectiveUpdatedAt(sessionId) ?? summary.updatedAt,
           unread: status?.completionUnread === true,
           failed: status?.completionFailed === true,
-          pending: status?.pendingInteraction !== undefined,
+          critical: summary.formatStatus === 'migration-required',
+          running: (status?.running ?? summary?.running) === true,
           archived: archivedSet.has(sessionId),
         }
         return h(TopicSessionRow, {
@@ -3468,22 +5431,22 @@ window.__ModuleLoader__.load({
 
       const renderGroup = (group) => {
         const expanded = group.expanded !== false
-        // The badge means "an active Session is hidden behind this fold": it
-        // lights only a group that is itself folded AND has an active Session
-        // somewhere in its subtree, with the same predicate the fold uses.
-        // An expanded group shows its active rows, so it carries no badge;
-        // the folded ancestor that hides them is the one that owes the hint.
-        const hasActive = !expanded
-          && subtreeSessionIds(group.id).some(sessionId => activeSessionIds.has(sessionId))
+        // A folded group summarizes only lights hidden behind its own fold.
+        // Expanded groups show their rows and therefore show no group light.
+        const indicator = expanded ? null : strongestTopicIndicator(
+          subtreeSessionIds(group.id).map(sessionId => sessionIndicators.get(sessionId)),
+        )
         return h('div', { key: group.id, role: 'none' }, [
           h(TopicGroupRow, {
             key: 'head', group, expanded,
             containsCurrent: currentGroupIds.has(group.id),
-            hasActive,
+            indicator,
             dropActive: dropGroupId === group.id,
             dropPosition: groupDrop?.id === group.id ? groupDrop.position : undefined,
             dragging: draggingGroupId === group.id,
             onToggle: () => {
+              // Folding a group is a container toggle, not the inactive-row
+              // fold: it always works, recent Sessions inside included.
               if (expanded) clearWatermarksForSubtree(group.id)
               actions.setGroupExpanded(group.id, !expanded)
             },
@@ -3688,13 +5651,47 @@ window.__ModuleLoader__.load({
           if (current?.kind === 'prompt.view' && current.sessionId === sessionId) closeDialog()
         }
 
+        /*
+         * Terminal dock. The Host owns the PTYs; this browser side only
+         * mirrors their state and polls the output tail for mounted panes.
+         * `xterm` lives in its own lazy chunk so the plugin entry stays small
+         * for anyone who never opens the terminal. `launcherFocus` is the
+         * hand-off between the two root-scoped surfaces: minimizing while the
+         * dock held focus asks the launcher to take focus once it is back.
+         */
+        const launcherFocus = { pending: false }
+        const terminal = createTerminalSource({
+          onAutoMinimize: () => {
+            const dock = document.querySelector('.wsm-terminalDock')
+            if (dock !== null && dock.contains(document.activeElement)) launcherFocus.pending = true
+          },
+        })
+        let terminalChunkPromise
+        const loadTerminalChunk = () => {
+          terminalChunkPromise ??= Promise.resolve()
+            .then(() => require.async('./client.terminal.js'))
+            .catch((error) => {
+              terminalChunkPromise = undefined
+              throw error
+            })
+          return terminalChunkPromise
+        }
+
         ctx.effect(() => {
           const element = document.createElement('style')
           element.dataset.pluginCss = 'workspace-magic'
           element.textContent = STYLES
           document.head.appendChild(element)
-          return () => { element.remove() }
+          return () => {
+            element.remove()
+            // The vendored xterm stylesheet is inserted on first terminal
+            // open; an unload must not leave it behind for the next copy.
+            document.getElementById('workspace-magic-terminal-css')?.remove()
+          }
         }, 'workspace-magic: stylesheet')
+        // Stop this browser's pumps when the plugin unloads. Host terminals
+        // belong to the Host process and are deliberately left running.
+        ctx.effect(() => () => { terminal.dispose() }, 'workspace-magic: terminal pumps')
 
         // No tree renders the document, so a failed read must at least speak:
         // one notice per failed load, instead of silently missing menu rows.
@@ -3722,12 +5719,13 @@ window.__ModuleLoader__.load({
         ctx.on('connection/reset', () => {
           closeDialog()
           groups.load()
+          if (terminal.store.getSnapshot().open) terminal.open()
         })
         // A Workspace registered while the app runs may point at a directory
         // that already carries a project document (cloned, pulled, or added
         // from another machine). The Host adopts such a document on its next
         // `state` read, so re-read whenever the set of Workspaces changes;
-        // only then can the new Workspace's checkbox start out checked and
+        // only then can the new Workspace's persistence start out on and
         // its groups appear without a reload.
         ctx.effect(() => {
           const list = ctx.get('workspaces')?.list
@@ -3868,186 +5866,106 @@ window.__ModuleLoader__.load({
         }
 
         /**
-         * Resolve one Intent for running an execution in a sidebar terminal:
-         * the Session to open, the sidebar service, and the terminal APIs.
-         * Every capability is optional so a deployment without the terminal
-         * controller degrades to a notice instead of throwing.
+         * Run one execution as a new terminal tab. The Host creates the PTY,
+         * sets the working directory, and writes the command itself, so no
+         * shell-specific "cd … && …" line is composed in the browser. Both
+         * modes share this path — a background run just leaves the dock
+         * minimized so its errors stay readable in the tab without pulling the
+         * page's focus down into the panel.
          */
-        const terminalCapabilities = () => {
-          const uiWorkspace = ctx.get('uiWorkspace')
-          const sidebarRight = ctx.get('sidebarRight')
-          const webTerminals = ctx.get('webTerminals')
-          const sessions = ctx.get('sessions')
-          return {
-            uiWorkspace,
-            sidebarRight,
-            webTerminals,
-            sessions,
-            available: uiWorkspace !== undefined && sessions !== undefined
-              && sidebarRight !== undefined && webTerminals !== undefined,
-          }
-        }
-
-        /**
-         * Run one execution in the sidebar terminal: open (or reuse) a
-         * Session for the execution's Workspace, open a sidebar terminal tab
-         * bound to it, and write the shell command once the terminal is
-         * ready. The command's full `cd <cwd> && <command>` line is sent so
-         * the working directory is exact even though the terminal itself
-         * starts in the Session's directory.
-         */
-        const runInTerminal = async (execution) => {
-          const caps = terminalCapabilities()
-          if (!caps.available) {
-            notify(t('exec.error.noTerminal'))
-            return
-          }
-          const { uiWorkspace, sessions, sidebarRight, webTerminals } = caps
-          let sessionId = sidebarRight.mounted?.getSnapshot?.()
-          if (sessionId === undefined) {
-            try {
-              sessionId = await sessions.create({ workspaceId: execution.workspaceId })
-              uiWorkspace.openSession(sessionId)
-            } catch (error) {
-              notify(`${t('exec.error')} — ${error instanceof Error ? error.message : String(error)}`)
+        const runInTerminalDock = async (execution, background = false) => {
+          try {
+            const info = await terminal.create({
+              title: execution.name,
+              cwd: execution.cwd,
+              command: execution.command,
+              ...(background ? { background: true } : {}),
+            })
+            if (background) {
+              notify(t('exec.startedBackground', { name: execution.name }))
+              watchBackgroundRun(execution, info)
+            } else {
+              terminal.activate(info.id)
+              notify(t('exec.started', { name: execution.name }))
+            }
+          } catch (error) {
+            const code = error instanceof Error ? error.code : undefined
+            if (code === 'route-missing' || code === 'terminal-unavailable' || code === 'terminal/unavailable') {
+              notify(t('exec.error.noTerminal'))
               return
             }
-          }
-          // The right sidebar acts on the Session on screen; wait until the
-          // navigation has landed there before opening the terminal page.
-          const mountDeadline = Date.now() + 10_000
-          while (sidebarRight.mounted?.getSnapshot?.() !== sessionId && Date.now() < mountDeadline) {
-            await new Promise(resolve => setTimeout(resolve, 60))
-          }
-          if (sidebarRight.mounted?.getSnapshot?.() !== sessionId) {
-            notify(t('exec.error.terminalTab'))
-            return
-          }
-          const before = new Set((sidebarRight.tabsIn?.(sessionId) ?? []).map(tab => tab.id))
-          try {
-            // Opening a terminal page in the sidebar: the shipped provider
-            // creates it through `sidebar.right.pane.tab` and the terminal
-            // model allocates the process from the current Session.
-            sidebarRight.openTab('terminal')
-          } catch {
-            // A sidebar without a registered terminal kind cannot host it.
-            notify(t('exec.error.terminalTab'))
-            return
-          }
-          const hostPlatform = groups.store.getSnapshot().platform
-            ?? ctx.get('remote')?.$host?.platform
-            ?? (typeof navigator !== 'undefined' ? navigator.platform : '')
-          const windows = hostPlatform === 'win32' || /^win/i.test(hostPlatform)
-          // Wait for the new tab record to appear, then adopt its terminal
-          // model (the same key the sidebar provider uses) and write the
-          // command line once the terminal is running and writable.
-          let terminalTab
-          const tabDeadline = Date.now() + 3_000
-          while (terminalTab === undefined && Date.now() < tabDeadline) {
-            terminalTab = (sidebarRight.tabsIn?.(sessionId) ?? []).find(tab => tab.kind === 'terminal' && !before.has(tab.id))
-            if (terminalTab === undefined) await new Promise(resolve => setTimeout(resolve, 40))
-          }
-          if (terminalTab === undefined) {
-            notify(t('exec.error.terminalTab'))
-            return
-          }
-          const view = webTerminals.view(sessionId, terminalTab.id, terminalTab.contentId)
-          const deadline = Date.now() + 15_000
-          let sent = false
-          while (Date.now() < deadline && !sent) {
-            const state = view.state.getSnapshot()
-            if (state.phase === 'failed' || state.phase === 'closed') break
-            if (state.writable && state.info?.state === 'running') {
-              const shellName = String(state.info?.shell?.name ?? state.info?.shell?.path ?? '')
-              const powershell = /pwsh|powershell/i.test(shellName)
-              const command = execution.command.replace(/\r?\n/g, '\r')
-              const exact = execution.cwd.replace(/'/g, "'\\''")
-              const exactPowerShell = execution.cwd.replace(/'/g, "''")
-              let line
-              if (windows && powershell) {
-                line = `Set-Location -LiteralPath '${exactPowerShell}'; ${command}`
-              } else if (windows) {
-                line = `cd /d "${execution.cwd}" && ${command}`
-              } else {
-                line = `cd '${exact}' && ${command}`
-              }
-              view.write(`${line}\r`)
-              sent = true
-              break
+            if (code === 'terminal/limit') {
+              notify(t('terminal.limit'))
+              return
             }
-            await new Promise(resolve => setTimeout(resolve, 80))
+            const message = error instanceof Error ? error.message : String(error)
+            notify(`${t('exec.error')} — ${message}`)
           }
-          if (!sent) {
-            notify(t('exec.error.terminalTimeout'))
-            return
-          }
-          notify(t('exec.started', { name: execution.name }))
         }
 
         /** Pending background runs whose completion still needs a notice. */
         const pendingRuns = new Map()
         ctx.effect(() => () => { pendingRuns.clear() }, 'workspace-magic: background runs')
-        /** Poll one Host run until it settles, then announce completion once. */
+        /**
+         * Announce one background run's outcome. The tab itself shows
+         * everything the process printed; this watcher exists so the person is
+         * told the run settled even while the dock stays minimized. Settled
+         * here means the tab left the dock (closed by hand, the page went
+         * away, the Host lost it) or its process exited with a nonzero code —
+         * an ordinary exit ends the shell and the tab, which then reports
+         * `closed` like any other finished tab.
+         */
         const watchBackgroundRun = (execution, run) => {
-          if (run === undefined || run.id === undefined) return
+          if (run === undefined || run?.id === undefined) return
           if (pendingRuns.has(run.id)) return
-          notify(t('exec.running', { name: execution.name }))
-          let failures = 0
-          const poll = async () => {
-            while (pendingRuns.has(run.id)) {
-              await new Promise(resolve => setTimeout(resolve, 700))
-              let latest
-              let snapshot
-              try {
-                const value = await call('executionRun', { runId: run.id })
-                latest = value.run
-                snapshot = value
-                failures = 0
-              } catch (error) {
-                const code = error instanceof Error ? error.code : undefined
-                if (code === 'not-found') {
-                  pendingRuns.delete(run.id)
-                  notify(t('exec.done.failed', { name: execution.name, detail: '' }))
-                  return
-                }
-                failures += 1
-                if (failures >= 60) {
-                  pendingRuns.delete(run.id)
-                  notify(t('exec.done.failed', { name: execution.name, detail: '' }))
-                  return
-                }
-                continue
-              }
-              if (latest === undefined || latest.status === 'running') continue
-              pendingRuns.delete(run.id)
-              if (snapshot !== undefined) groups.publish(snapshot)
-              if (latest.status === 'completed') {
-                notify(t('exec.done.ok', { name: execution.name }))
-              } else if (latest.exitCode !== null && latest.exitCode !== undefined) {
-                notify(t('exec.done.failedCode', { name: execution.name, code: latest.exitCode }))
-              } else if (latest.signal !== undefined) {
-                notify(t('exec.done.failedSignal', { name: execution.name, signal: latest.signal }))
-              } else {
-                notify(t('exec.done.failed', { name: execution.name, detail: latest.error ? ` — ${latest.error}` : '' }))
-              }
+          const settle = (reason, detail) => {
+            if (!pendingRuns.delete(run.id)) return
+            unwatch()
+            if (reason === 'failed') {
+              const message = detail?.error !== undefined ? ` — ${detail.error}` : ''
+              notify(t('exec.done.failed', { name: execution.name, detail: message }))
+              return
+            }
+            if (detail?.signal !== null && detail?.signal !== undefined) {
+              notify(t('exec.done.failedSignal', { name: execution.name, signal: detail.signal }))
+            } else if (typeof detail?.exitCode === 'number' && detail.exitCode !== 0) {
+              notify(t('exec.done.failedCode', { name: execution.name, code: detail.exitCode }))
+            } else if (reason === 'closed') {
+              notify(t('exec.done.cancelled', { name: execution.name }))
+            } else {
+              notify(t('exec.done.ok', { name: execution.name }))
             }
           }
+          const unwatch = terminal.watchExit(run.id, settle)
+          // The dock's own pumps are silent while the panel stays minimized,
+          // so a plain exit would go unnoticed until the tab is closed; this
+          // poll settles the run the moment the process ends. `null` means
+          // the tab already left the dock and the exit watcher above spoke.
+          const stopPolling = terminal.watchSettled(run.id, (detail) => {
+            if (detail === null) return
+            if (detail.error !== undefined) {
+              settle('failed', detail)
+              return
+            }
+            if (detail.signal !== null && detail.signal !== undefined) {
+              settle('signal', detail)
+              return
+            }
+            if (typeof detail.exitCode === 'number' && detail.exitCode !== 0) {
+              settle('code', detail)
+              return
+            }
+            settle('exited', detail)
+          })
+          const stopBoth = () => { stopPolling(); unwatch() }
           pendingRuns.set(run.id, true)
-          void poll()
+          return stopBoth
         }
 
         /** Run one execution in its chosen mode. */
         const runExecution = (execution) => {
           if (execution === undefined) return
-          if (execution.mode !== 'background') {
-            void runInTerminal(execution)
-            return
-          }
-          attempt(t('exec.error'), async () => {
-            const value = await call('runExecution', { id: execution.id })
-            groups.publish(value)
-            watchBackgroundRun(execution, value.run)
-          })
+          void runInTerminalDock(execution, execution.mode === 'background')
         }
 
         const actions = {
@@ -4272,10 +6190,7 @@ window.__ModuleLoader__.load({
         // the Workspace menu gain one row alongside every shipped row (rename,
         // archive-all, delete, reveal). In the shipped grouping modes the
         // group and execution rows resolve to nothing, so the right-click
-        // menu is the shipped menu plus the project-persistence toggle.
-        // `persistRowWorkspaceId` is declared first so the resolver below
-        // never sees an uninitialized binding.
-        let persistRowWorkspaceId
+        // menu is the shipped menu plus the project-persistence status row.
         ctx.effect(() => ctx.contextMenus.register({
           id: 'workspace-magic.groups',
           target: 'workspace',
@@ -4284,15 +6199,21 @@ window.__ModuleLoader__.load({
           resolve: ({ workspaceId, path, displayTitle }) => {
             const state = groups.store.getSnapshot()
             // Project persistence is a property of the Workspace, not of the
-            // topic view, so its row appears in every grouping mode. It
-            // resolves first so the wrapped Menu learns the Workspace before
-            // the rows below are built.
+            // topic view, so its row appears in every grouping mode. The
+            // status light and the state word are both fixed at resolve time,
+            // from the same snapshot the row's click toggles.
             const projectBacked = state.persistence?.[workspaceId] === true
-            persistRowWorkspaceId = workspaceId
             const persistRow = {
               id: PERSIST_ROW_ID,
-              label: t('persist.project'),
-              icon: { key: 'workspace-magic.persist' },
+              label: h('span', {
+                className: 'wsm-persistLabel',
+                'data-on': projectBacked ? 'true' : 'false',
+              }, [
+                h('span', { key: 'name', className: 'wsm-persistName' }, t('persist.project')),
+                h('span', { key: 'state', className: 'wsm-persistState' },
+                  t(projectBacked ? 'persist.on' : 'persist.off')),
+              ]),
+              icon: { key: persistenceIconKey(projectBacked) },
               run: () => { void toggleProjectPersistence(workspaceId, path, !projectBacked) },
             }
             if (modeStore.getSnapshot() !== 'topic') return [persistRow]
@@ -4338,7 +6259,7 @@ window.__ModuleLoader__.load({
         /**
          * Move one Workspace's groups and executions between this machine and
          * its project directory, then publish the Host's answer. A failure is
-         * reported and leaves the checkbox where it was.
+         * reported and leaves the status row where it was.
          * @param {string} workspaceId - Workspace to switch.
          * @param {string} workspacePath - its directory, the project root.
          * @param {boolean} enabled - whether the records should live in the project.
@@ -4624,7 +6545,14 @@ window.__ModuleLoader__.load({
           },
         }), 'workspace-magic: execution marker menu')
 
-       ctx.slots.inject('contextMenu.icon', function* () {
+        // A persistence row's status light: green while the Workspace's
+        // records live in the project, gray while they live on this machine.
+        // The row picks the icon key from the current state, and these two
+        // registrations paint it with the shared state-dot colors, so it
+        // matches the shipped Session row's indicators in every theme.
+        const PersistOnIcon = () => h(StateDot, { state: 'done', size: 12 })
+        const PersistOffIcon = () => h(StateDot, { state: 'idle', size: 12 })
+        ctx.slots.inject('contextMenu.icon', function* () {
           for (const [key, Icon] of Object.entries({
             'workspace-magic.new-group': IconFolderOpenRegular,
             'workspace-magic.group': IconLayersOutlineRegular,
@@ -4634,37 +6562,14 @@ window.__ModuleLoader__.load({
             'workspace-magic.delete': IconTrashOutlineRegular,
             'workspace-magic.run': IconPlayOutlineRegular,
             'workspace-magic.manage': IconSettingsOutlineRegular,
-            'workspace-magic.persist': IconLayersOutlineRegular,
+            'workspace-magic.persist-on': PersistOnIcon,
+            'workspace-magic.persist-off': PersistOffIcon,
           })) {
             yield ctx.slots.register({ name: 'contextMenu.icon', key }, Icon)
           }
         })
 
         /* --------------------------------------------------- topic-grouping view */
-
-        /**
-         * Draw the Workspace context menu's project-persistence row as a
-         * checked or unchecked toggle. A data action cannot carry a checked
-         * state, so this reuses the Menu's own trailing check — the same mark
-         * the view-options menu uses for its current row — driven through
-         * `selectedIds`. The row is matched by its action id's last segment,
-         * which this plugin owns, so an upstream change to how the menu
-         * encodes provider ids leaves the mark intact.
-         * @param {object} props - props on their way to the shipped `Menu`.
-         * @returns {object} the same props, with the row's check requested.
-         */
-        const drawPersistenceCheck = (props) => {
-          const rows = Array.isArray(props.items) ? props.items : []
-          const row = rows.find(entry => typeof entry?.id === 'string'
-            && entry.id.slice(entry.id.lastIndexOf('/') + 1) === PERSIST_ROW_ID)
-          if (row === undefined) return props
-          const checked = persistRowWorkspaceId !== undefined
-            && groups.store.getSnapshot().persistence?.[persistRowWorkspaceId] === true
-          if (!checked) return props
-          const selectedIds = Array.isArray(props.selectedIds) ? [...props.selectedIds] : []
-          if (!selectedIds.includes(row.id)) selectedIds.push(row.id)
-          return { ...props, selectedIds }
-        }
 
         /**
          * Add "Topic grouping" to the shipped view-options menu's grouping
@@ -4675,9 +6580,7 @@ window.__ModuleLoader__.load({
          * shipped "Group by" heading) gains the extra row; every other menu
          * and every other shipped grouping row renders unchanged. The wrapped
          * menu never touches the section header or its controls.
-         * The one thing any other menu may gain is the checked state of this
-         * plugin's own project-persistence row (see
-         * {@link drawPersistenceCheck}); nothing else about them changes.
+         * Every other menu renders exactly as shipped.
          */
         const installTopicGroupingMenu = () => {
           // The shipped browser requires `.../primitives/client`; this plugin          // requires the bare package. Both names normally resolve to one
@@ -4712,10 +6615,8 @@ window.__ModuleLoader__.load({
                 && items.some(entry => entry.id === 'workspace-tree')
                 && items.some(entry => entry.id === 'flat')
               if (!isViewOptions || items.some(entry => entry.id === 'topic')) {
-                // Any other menu is left as shipped, except that the
-                // Workspace context menu's project-persistence row gets its
-                // checked state drawn here.
-                return h(original, drawPersistenceCheck(props))
+                // Any other menu is left as shipped.
+                return h(original, props)
               }
               const topic = {
                 id: 'topic',
@@ -4814,8 +6715,9 @@ window.__ModuleLoader__.load({
                     entries: value.entries ?? [],
                   }
                 },
-                directoryList: async (path) => {
-                  const value = await call('directoryList', { path })
+                /** A relative path is taken against that Workspace's root by the Host. */
+                directoryList: async (path, workspaceId) => {
+                  const value = await call('directoryList', { path, workspaceId })
                   return value.listing
                 },
                 directoryCreate: async (path, name) => {
@@ -4849,6 +6751,40 @@ window.__ModuleLoader__.load({
               onFallback: fallbackToWorkspace,
             }),
           }, TopicHost)
+          // The terminal launcher owns the chord and the button pinned beside
+          // the shipped Workspace search button. It renders even before the
+          // first open so the button is present on the initial sidebar; the
+          // dock itself is the frame's bottom panel (see below).
+          yield ctx.slots.register({
+            name: 'shell.overlay',
+            id: 'workspace-magic.terminal',
+            order: 10,
+            locale: NS,
+            inject: () => ({
+              hooks: { terminal: terminal.store },
+              terminal,
+              launcherFocus,
+            }),
+          }, TerminalLauncher)
+        })
+
+        // The terminal dock is the application-wide bottom panel: the frame's
+        // shell.bottom seat below all three columns, full width, whose height
+        // comes straight off the columns. Root-scoped, so it is global — it
+        // never remounts on a Session switch or main-panel navigation, and
+        // needs no Session; the launcher or the chord brings it back.
+        ctx.slots.inject('shell.bottom', function* () {
+          yield ctx.slots.register({
+            name: 'shell.bottom',
+            locale: NS,
+            inject: () => ({
+              hooks: { terminal: terminal.store },
+              terminal,
+              loadTerminalChunk,
+              notify,
+              launcherFocus,
+            }),
+          }, TerminalDock)
         })
 
         // The host owns this right-aligned seat on the blank-session Hero.

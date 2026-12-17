@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, readdirSync, writeFileSync, mkdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { WorkspaceStore, projectStorePath } from '../src/store.js'
+import { ProjectStore, WorkspaceStore, projectStorePath } from '../src/store.js'
 
-// A Workspace is stored in exactly one place: the machine document, or
-// `<workspace>/.dsh/dsh-workspace-magic/groups.json` once the user turns on
-// project persistence. Exercise the moves on real temporary directories.
+// Shared group and execution configuration moves between the machine and a
+// split Git-friendly project store. Session membership and prompt snapshots
+// are private and always remain in the machine document.
 
 const group = (id, workspaceId, sessionIds = [], parentId) => ({
   id, workspaceId, name: id, prompt: '', sessionIds, createdAt: 1,
@@ -33,6 +33,26 @@ function fixture() {
   return { root, localPath, projectA, projectB, writeLocal, readJson }
 }
 
+/** Read one Workspace's project store through the same decoder the Host uses. */
+async function readProject(workspacePath) {
+  return new ProjectStore(workspacePath).read()
+}
+
+/** Every file under one directory, relative to it, for "nothing changed" checks. */
+function treeOf(directory) {
+  const files = {}
+  const walk = (current, prefix) => {
+    for (const entry of readdirSync(current, { withFileTypes: true })) {
+      const relative = prefix === '' ? entry.name : `${prefix}/${entry.name}`
+      const path = join(current, entry.name)
+      if (entry.isDirectory()) walk(path, relative)
+      else files[relative] = readFileSync(path, 'utf8')
+    }
+  }
+  walk(directory, '')
+  return files
+}
+
 const twoWorkspaces = {
   version: 4,
   groups: [group('a-root', 'ws-a', ['s-a1']), group('a-child', 'ws-a', ['s-a2'], 'a-root'), group('b-root', 'ws-b', ['s-b1'])],
@@ -52,22 +72,28 @@ test('a default Workspace stays on this machine and no project folder appears', 
   assert.deepEqual(document.executions.map(entry => entry.id), ['a-exec', 'a-group-exec', 'b-exec'])
 })
 
-test('turning persistence on moves only that Workspace into its project', async () => {
+test('turning persistence on shares only that Workspace, never its Sessions', async () => {
   const f = fixture()
   f.writeLocal(twoWorkspaces)
   const store = new WorkspaceStore(f.localPath)
   await store.setPersistence('ws-a', f.projectA, true)
 
-  const project = f.readJson(projectStorePath(f.projectA))
+  const project = await readProject(f.projectA)
   assert.deepEqual(project.groups.map(entry => entry.id), ['a-root', 'a-child'])
   assert.deepEqual(project.executions.map(entry => entry.id), ['a-exec', 'a-group-exec'])
-  assert.deepEqual(project.sessionPrompts, { 's-a2': 'A prompt' })
+  assert.deepEqual(project.sessionPrompts, {})
+  assert.deepEqual(project.groups.map(entry => entry.sessionIds), [[], []])
   assert.equal(project.groups[1].parentId, 'a-root', 'nesting survives the move')
+  assert.equal(existsSync(projectStorePath(f.projectA)), false, 'the single legacy file is not written')
+  assert.equal(existsSync(join(f.projectA, '.dsh', 'dsh-workspace-magic', 'manifest.json')), true)
+  assert.equal(existsSync(join(f.projectA, '.dsh', 'dsh-workspace-magic', 'groups', 'a-root.json')), true)
+  assert.equal(existsSync(join(f.projectA, '.dsh', 'dsh-workspace-magic', 'sessions')), false)
 
   const local = f.readJson(f.localPath)
-  assert.deepEqual(local.groups.map(entry => entry.id), ['b-root'])
-  assert.deepEqual(local.executions.map(entry => entry.id), ['b-exec'])
-  assert.deepEqual(local.sessionPrompts, { 's-b1': 'B prompt' })
+  assert.deepEqual(local.groups.map(entry => entry.id), ['a-root', 'a-child', 'b-root'])
+  assert.deepEqual(local.groups[1].sessionIds, ['s-a2'])
+  assert.deepEqual(local.executions.map(entry => entry.id), ['a-exec', 'a-group-exec', 'b-exec'])
+  assert.deepEqual(local.sessionPrompts, { 's-a2': 'A prompt', 's-b1': 'B prompt' })
   assert.deepEqual(store.projectWorkspaces(), ['ws-a'])
 
   // The logical document still shows everything.
@@ -77,7 +103,7 @@ test('turning persistence on moves only that Workspace into its project', async 
   assert.deepEqual(document.sessionPrompts, { 's-a2': 'A prompt', 's-b1': 'B prompt' })
 })
 
-test('edits after enabling land in the project file only', async () => {
+test('shared edits land in the project while Session edits stay on this machine', async () => {
   const f = fixture()
   f.writeLocal(twoWorkspaces)
   const store = new WorkspaceStore(f.localPath)
@@ -96,18 +122,18 @@ test('edits after enabling land in the project file only', async () => {
     groups: document.groups.map(entry => (entry.id === 'b-root' ? { ...entry, name: 'Other' } : entry)),
   }))
 
-  const project = f.readJson(projectStorePath(f.projectA))
+  const project = await readProject(f.projectA)
   assert.equal(project.groups[0].name, 'Renamed')
-  assert.deepEqual(project.groups[0].sessionIds, ['s-new', 's-a1'])
+  assert.deepEqual(project.groups[0].sessionIds, [])
   assert.deepEqual(project.executions.map(entry => entry.id), ['a-exec', 'a-group-exec', 'a-new'])
-  assert.equal(project.sessionPrompts['s-new'], 'New prompt')
+  assert.deepEqual(project.sessionPrompts, {})
 
   const local = f.readJson(f.localPath)
-  assert.equal(local.groups[0].name, 'Other')
-  assert.equal(local.groups[0].id, 'b-root')
-  assert.equal(local.sessionPrompts['s-new'], undefined, 'the project Workspace\'s new snapshot stays out of the machine document')
-  assert.deepEqual(local.executions.map(entry => entry.id), ['b-exec'])
-  assert.equal(localBefore.groups[0].id, 'b-root')
+  assert.equal(local.groups.find(entry => entry.id === 'b-root').name, 'Other')
+  assert.deepEqual(local.groups.find(entry => entry.id === 'a-root').sessionIds, ['s-new', 's-a1'])
+  assert.equal(local.sessionPrompts['s-new'], 'New prompt')
+  assert.deepEqual(local.executions.map(entry => entry.id), ['a-exec', 'a-group-exec', 'b-exec', 'a-new'])
+  assert.equal(localBefore.groups[0].id, 'a-root')
 })
 
 test('turning persistence off moves the records back and deletes the project copy', async () => {
@@ -124,6 +150,7 @@ test('turning persistence off moves the records back and deletes the project cop
 
   assert.deepEqual(store.projectWorkspaces(), [])
   assert.equal(existsSync(projectStorePath(f.projectA)), false, 'the project file is removed')
+  assert.equal(existsSync(join(f.projectA, '.dsh', 'dsh-workspace-magic')), false, 'the split project store is removed')
   assert.equal(existsSync(join(f.projectA, '.dsh')), false, 'empty .dsh directories are removed')
   const local = f.readJson(f.localPath)
   assert.deepEqual(local.groups.map(entry => entry.id).sort(), ['a-child', 'a-later', 'a-root', 'b-root'])
@@ -145,16 +172,18 @@ test('unchecking keeps other folders the project owns', async () => {
   assert.equal(existsSync(join(f.projectA, '.dsh')), true)
 })
 
-test('a Workspace added on a directory that already carries a project document starts checked', async () => {
+test('a project is adopted without moving its legacy Sessions back into Git', async () => {
   const f = fixture()
-  // A colleague's or a previous machine's file, written under their Workspace id.
-  const stale = join(f.projectA, '.dsh', 'dsh-workspace-magic', 'groups.json')
-  mkdirSync(join(f.projectA, '.dsh', 'dsh-workspace-magic'), { recursive: true })
-  writeFileSync(stale, JSON.stringify({
+  // An old split store carried Session membership and prompts in the project.
+  await new ProjectStore(f.projectA).replace({
     version: 4,
-    groups: [group('from-project', 'ws-elsewhere', ['s-shared'])],
-    sessionPrompts: { 's-shared': 'Project prompt' },
+    groups: [group('from-project', 'ws-elsewhere')],
+    sessionPrompts: {},
     executions: [execution('from-project', 'ws-elsewhere')],
+  })
+  mkdirSync(join(f.projectA, '.dsh', 'dsh-workspace-magic', 'sessions'), { recursive: true })
+  writeFileSync(join(f.projectA, '.dsh', 'dsh-workspace-magic', 'sessions', 's-shared.json'), JSON.stringify({
+    id: 's-shared', groupId: 'from-project', order: 1024, prompt: 'Project prompt',
   }))
   // This machine still remembers an outdated copy of the same directory.
   f.writeLocal({
@@ -171,18 +200,50 @@ test('a Workspace added on a directory that already carries a project document s
   assert.deepEqual(document.groups.map(entry => [entry.id, entry.workspaceId]), [['from-project', 'ws-a']])
   assert.deepEqual(document.executions.map(entry => [entry.id, entry.workspaceId]), [['from-project', 'ws-a']])
   assert.deepEqual(document.sessionPrompts, { 's-shared': 'Project prompt' })
+  assert.deepEqual(document.groups[0].sessionIds, ['s-shared'])
+  assert.equal(existsSync(join(f.projectA, '.dsh', 'dsh-workspace-magic', 'sessions')), false)
   // The superseded local copy is gone from this machine.
   const local = f.readJson(f.localPath)
-  assert.deepEqual(local.groups, [])
+  assert.deepEqual(local.groups.map(entry => entry.id), ['from-project'])
+  assert.deepEqual(local.sessionPrompts, { 's-shared': 'Project prompt' })
   // The project file itself is left as written until something changes.
-  assert.deepEqual(f.readJson(stale).groups.map(entry => entry.workspaceId), ['ws-elsewhere'])
+  assert.equal(readFileSync(join(f.projectA, '.dsh', 'dsh-workspace-magic', 'groups', 'from-project.json'), 'utf8')
+    .includes('ws-elsewhere'), false)
 
   await store.write(document2 => ({
     ...document2,
     groups: document2.groups.map(entry => ({ ...entry, name: 'Edited' })),
   }))
-  assert.equal(f.readJson(stale).groups[0].name, 'Edited')
-  assert.equal(f.readJson(stale).groups[0].workspaceId, 'ws-a', 'the first write rebinds the file to this Workspace')
+  assert.equal(f.readJson(join(f.projectA, '.dsh', 'dsh-workspace-magic', 'groups', 'from-project.json')).name, 'Edited')
+  const documentAgain = await store.read()
+  assert.equal(documentAgain.groups[0].workspaceId, 'ws-a', 'the read rebinds the file to this Workspace')
+})
+
+test('a legacy single-file project migrates immediately and recovers Sessions locally', async () => {
+  const f = fixture()
+  const legacy = join(f.projectA, '.dsh', 'dsh-workspace-magic', 'groups.json')
+  mkdirSync(join(f.projectA, '.dsh', 'dsh-workspace-magic'), { recursive: true })
+  writeFileSync(legacy, JSON.stringify({
+    version: 4,
+    groups: [group('from-legacy', 'ws-elsewhere', ['s-legacy'])],
+    sessionPrompts: { 's-legacy': 'Legacy prompt' },
+    executions: [execution('legacy-exec', 'ws-elsewhere')],
+  }))
+  const store = new WorkspaceStore(f.localPath)
+  assert.equal(await store.inspectWorkspace('ws-a', f.projectA), true)
+  assert.deepEqual((await store.read()).groups.map(entry => entry.id), ['from-legacy'])
+  assert.deepEqual((await store.read()).groups[0].sessionIds, ['s-legacy'])
+  assert.deepEqual((await store.read()).sessionPrompts, { 's-legacy': 'Legacy prompt' })
+  assert.equal(existsSync(legacy), false, 'the legacy file is removed on adoption')
+
+  await store.write(document => ({
+    ...document,
+    groups: document.groups.map(entry => ({ ...entry, name: 'Migrated' })),
+  }))
+  const project = await readProject(f.projectA)
+  assert.equal(project.groups[0].name, 'Migrated')
+  assert.deepEqual(project.sessionPrompts, {})
+  assert.deepEqual(project.executions.map(entry => entry.id), ['legacy-exec'])
 })
 
 test('a Workspace without a project document is unchecked, and a missing directory is tolerated', async () => {
@@ -215,13 +276,13 @@ test('several Workspaces can be project-backed at once and move independently', 
   await store.setPersistence('ws-a', f.projectA, true)
   await store.setPersistence('ws-b', f.projectB, true)
   assert.deepEqual(store.projectWorkspaces(), ['ws-a', 'ws-b'])
-  assert.deepEqual(f.readJson(f.localPath).groups, [])
-  assert.deepEqual(f.readJson(f.localPath).sessionPrompts, {})
+  assert.deepEqual(f.readJson(f.localPath).groups.map(entry => entry.id), ['a-root', 'a-child', 'b-root'])
+  assert.deepEqual(f.readJson(f.localPath).sessionPrompts, { 's-a2': 'A prompt', 's-b1': 'B prompt' })
 
   await store.setPersistence('ws-a', f.projectA, false)
   assert.deepEqual(store.projectWorkspaces(), ['ws-b'])
-  assert.deepEqual(f.readJson(f.localPath).groups.map(entry => entry.id), ['a-root', 'a-child'])
-  assert.deepEqual(f.readJson(projectStorePath(f.projectB)).groups.map(entry => entry.id), ['b-root'])
+  assert.deepEqual(f.readJson(f.localPath).groups.map(entry => entry.id), ['a-root', 'a-child', 'b-root'])
+  assert.deepEqual((await readProject(f.projectB)).groups.map(entry => entry.id), ['b-root'])
   const document = await store.read()
   assert.equal(document.groups.length, 3)
 })
@@ -231,13 +292,13 @@ test('re-enabling an already enabled Workspace changes nothing', async () => {
   f.writeLocal(twoWorkspaces)
   const store = new WorkspaceStore(f.localPath)
   await store.setPersistence('ws-a', f.projectA, true)
-  const before = readFileSync(projectStorePath(f.projectA), 'utf8')
+  const before = treeOf(join(f.projectA, '.dsh', 'dsh-workspace-magic'))
   await store.setPersistence('ws-a', f.projectA, true)
   await store.setPersistence('ws-b', f.projectB, false)
-  assert.equal(readFileSync(projectStorePath(f.projectA), 'utf8'), before)
+  assert.deepEqual(treeOf(join(f.projectA, '.dsh', 'dsh-workspace-magic')), before)
 })
 
-test('a prompt snapshot follows its Workspace after the Session left every group', async () => {
+test('a prompt snapshot stays local after its Session left every group', async () => {
   const f = fixture()
   f.writeLocal(twoWorkspaces)
   const store = new WorkspaceStore(f.localPath)
@@ -248,9 +309,9 @@ test('a prompt snapshot follows its Workspace after the Session left every group
     groups: current.groups.map(entry => (entry.id === 'a-child' ? { ...entry, sessionIds: [] } : entry)),
   }))
   await store.setPersistence('ws-a', f.projectA, true)
-  const project = f.readJson(projectStorePath(f.projectA))
-  assert.deepEqual(project.sessionPrompts, { 's-a2': 'A prompt' })
-  assert.deepEqual(f.readJson(f.localPath).sessionPrompts, { 's-b1': 'B prompt' })
+  const project = await readProject(f.projectA)
+  assert.deepEqual(project.sessionPrompts, {})
+  assert.deepEqual(f.readJson(f.localPath).sessionPrompts, { 's-a2': 'A prompt', 's-b1': 'B prompt' })
   assert.equal(document.groups.length, 3)
 })
 
@@ -266,5 +327,131 @@ test('warmSync exposes local data before any await, then projects join after ins
   assert.deepEqual(store.snapshot().sessionPrompts, { 's-a2': 'A prompt', 's-b1': 'B prompt' })
   await store.inspectWorkspace('ws-a', f.projectA)
   assert.deepEqual(store.snapshot().groups.map(entry => entry.id), ['b-root', 'p'])
-  assert.deepEqual(store.snapshot().sessionPrompts, { 's-b1': 'B prompt' })
+  assert.deepEqual(store.snapshot().sessionPrompts, { 's-a2': 'A prompt', 's-b1': 'B prompt' })
+})
+
+test('Session membership, order, and snapshots survive repeated persistence switches unchanged', async () => {
+  const f = fixture()
+  f.writeLocal(twoWorkspaces)
+  const store = new WorkspaceStore(f.localPath)
+  await store.setPersistence('ws-a', f.projectA, true)
+  const beforeProject = treeOf(join(f.projectA, '.dsh', 'dsh-workspace-magic'))
+  await store.write(document => ({
+    ...document,
+    groups: document.groups.map(entry => (entry.id === 'a-root'
+      ? { ...entry, sessionIds: ['s-new', ...entry.sessionIds] }
+      : entry)),
+    sessionPrompts: { ...document.sessionPrompts, 's-new': 'Private prompt', orphan: 'Orphan prompt' },
+  }))
+  assert.deepEqual(treeOf(join(f.projectA, '.dsh', 'dsh-workspace-magic')), beforeProject,
+    'a Session-only mutation does not rewrite shared project records')
+  const local = f.readJson(f.localPath)
+  assert.deepEqual(local.groups.find(entry => entry.id === 'a-root').sessionIds, ['s-new', 's-a1'])
+  assert.equal(local.sessionPrompts.orphan, 'Orphan prompt')
+  await store.setPersistence('ws-a', f.projectA, false)
+  assert.deepEqual(f.readJson(f.localPath), local)
+  await store.setPersistence('ws-a', f.projectA, true)
+  assert.deepEqual(f.readJson(f.localPath), local)
+  assert.deepEqual((await store.read()).sessionPrompts, local.sessionPrompts)
+})
+
+test('adopting project groups preserves machine Session state and recovers only missing legacy records', async () => {
+  const f = fixture()
+  f.writeLocal({
+    version: 4,
+    groups: [group('shared', 'ws-a', ['local-first', 'both']), group('stale-only', 'ws-a', ['removed-group'])],
+    sessionPrompts: { both: 'Machine wins', local: 'Local only', 'removed-group': 'Keep orphan' },
+    executions: [],
+  })
+  await new ProjectStore(f.projectA).replace({
+    version: 4,
+    groups: [group('shared', 'old-workspace')],
+    sessionPrompts: {},
+    executions: [],
+  })
+  const sessions = join(f.projectA, '.dsh', 'dsh-workspace-magic', 'sessions')
+  mkdirSync(sessions, { recursive: true })
+  for (const [id, prompt] of [['both', 'Project loses'], ['legacy-first', 'Recovered']]) {
+    writeFileSync(join(sessions, `${id}.json`), JSON.stringify({ id, groupId: 'shared', order: 1024, prompt }))
+  }
+  writeFileSync(join(sessions, 'removed-group.json'), JSON.stringify({
+    id: 'removed-group', groupId: 'stale-only', order: 1024, prompt: 'Do not overwrite',
+  }))
+  const store = new WorkspaceStore(f.localPath)
+  await store.inspectWorkspace('ws-a', f.projectA)
+  const document = await store.read()
+  assert.deepEqual(document.groups.map(entry => entry.id), ['shared'])
+  assert.deepEqual(document.groups[0].sessionIds, ['local-first', 'both', 'legacy-first'])
+  assert.deepEqual(document.sessionPrompts, {
+    both: 'Machine wins', local: 'Local only', 'removed-group': 'Keep orphan', 'legacy-first': 'Recovered',
+  })
+  const local = f.readJson(f.localPath)
+  assert.equal(local.groups.length, 1)
+  assert.deepEqual(local.sessionPrompts, document.sessionPrompts)
+  assert.equal(existsSync(join(f.projectA, '.dsh', 'dsh-workspace-magic', 'sessions')), false)
+  assert.equal(existsSync(projectStorePath(f.projectA)), false)
+})
+
+test('invalid legacy JSON is not treated as an empty project and erased', async () => {
+  const f = fixture()
+  f.writeLocal(twoWorkspaces)
+  const legacy = projectStorePath(f.projectA)
+  mkdirSync(join(legacy, '..'), { recursive: true })
+  writeFileSync(legacy, '{broken')
+  const store = new WorkspaceStore(f.localPath)
+  await assert.rejects(store.inspectWorkspace('ws-a', f.projectA))
+  assert.equal(readFileSync(legacy, 'utf8'), '{broken')
+  assert.deepEqual(f.readJson(f.localPath), twoWorkspaces)
+})
+
+test('a restored sessions folder is self-healed on every later inspection', async () => {
+  const f = fixture()
+  f.writeLocal(twoWorkspaces)
+  const store = new WorkspaceStore(f.localPath)
+  await store.setPersistence('ws-a', f.projectA, true)
+  const sessions = join(f.projectA, '.dsh', 'dsh-workspace-magic', 'sessions')
+  mkdirSync(sessions, { recursive: true })
+  writeFileSync(join(sessions, 'restored.json'), JSON.stringify({
+    id: 'restored', groupId: 'a-root', order: 1, prompt: 'Recovered after restore',
+  }))
+  const localBefore = f.readJson(f.localPath)
+  assert.equal(await store.inspectWorkspace('ws-a', f.projectA), true)
+  assert.equal(existsSync(sessions), false)
+  const local = f.readJson(f.localPath)
+  assert.equal(local.sessionPrompts.restored, 'Recovered after restore')
+  assert.deepEqual(local.groups.find(entry => entry.id === 'a-root').sessionIds,
+    [...localBefore.groups.find(entry => entry.id === 'a-root').sessionIds, 'restored'])
+  assert.deepEqual(local.sessionPrompts['s-a2'], 'A prompt', 'existing local Session data is preserved')
+})
+
+test('a mixed split and legacy store recovers legacy Sessions before deleting the old file', async () => {
+  const f = fixture()
+  f.writeLocal(twoWorkspaces)
+  await new ProjectStore(f.projectA).replace({
+    version: 4,
+    groups: [group('from-project', 'ws-old')],
+    sessionPrompts: {},
+    executions: [],
+  })
+  const legacy = projectStorePath(f.projectA)
+  writeFileSync(legacy, JSON.stringify({
+    version: 4,
+    groups: [group('from-project', 'ws-old', ['legacy-session'])],
+    sessionPrompts: { 'legacy-session': 'Legacy prompt', orphan: 'Orphan prompt' },
+    executions: [],
+  }))
+  const store = new WorkspaceStore(f.localPath)
+  await store.inspectWorkspace('ws-a', f.projectA)
+  const document = await store.read()
+  assert.deepEqual(document.groups.find(entry => entry.id === 'from-project').sessionIds, ['legacy-session'])
+  assert.equal(document.sessionPrompts['legacy-session'], 'Legacy prompt')
+  assert.equal(document.sessionPrompts.orphan, 'Orphan prompt')
+  assert.equal(existsSync(legacy), false)
+  const local = f.readJson(f.localPath)
+  assert.equal(local.sessionPrompts['legacy-session'], 'Legacy prompt')
+  await store.write(current => ({
+    ...current,
+    groups: current.groups.map(entry => (entry.id === 'from-project' ? { ...entry, name: 'Renamed' } : entry)),
+  }))
+  assert.equal(f.readJson(f.localPath).sessionPrompts['legacy-session'], 'Legacy prompt')
 })

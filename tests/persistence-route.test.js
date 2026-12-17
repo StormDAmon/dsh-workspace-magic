@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { apply } from '../src/index.js'
-import { projectStorePath } from '../src/store.js'
+import { ProjectStore, projectStorePath } from '../src/store.js'
 
 // The Host route is where the checkbox meets the disk: `state` reports which
 // Workspaces are project-backed, and `setPersistence` moves the records.
@@ -118,10 +118,12 @@ test('checking the box moves only that Workspace and the next state agrees', asy
     // The response carries the full document, so the browser publishes it directly.
     assert.deepEqual(on.body.value.groups.map(entry => entry.id), ['a', 'b'])
 
-    assert.deepEqual(JSON.parse(readFileSync(projectStorePath(m.projectA), 'utf8')).groups.map(g => g.id), ['a'])
+    assert.deepEqual((await new ProjectStore(m.projectA).read()).groups.map(g => g.id), ['a'])
     const local = JSON.parse(readFileSync(m.localPath, 'utf8'))
-    assert.deepEqual(local.groups.map(g => g.id), ['b'])
-    assert.deepEqual(local.sessionPrompts, {})
+    assert.deepEqual(local.groups.map(g => g.id), ['a', 'b'])
+    assert.deepEqual(local.groups[0].sessionIds, ['s1'])
+    assert.deepEqual(local.sessionPrompts, { s1: 'A prompt' })
+    assert.equal(existsSync(join(m.projectA, '.dsh', 'dsh-workspace-magic', 'sessions')), false)
 
     const state = await post(host.route(), { op: 'state' })
     assert.deepEqual(state.body.value.persistence, ['ws-a'])
@@ -140,6 +142,7 @@ test('unchecking moves the records back and removes the project document', async
     assert.equal(off.body.ok, true)
     assert.deepEqual(off.body.value.persistence, [])
     assert.equal(existsSync(projectStorePath(m.projectA)), false)
+    assert.equal(existsSync(join(m.projectA, '.dsh', 'dsh-workspace-magic')), false)
     assert.equal(existsSync(join(m.projectA, '.dsh')), false)
     const local = JSON.parse(readFileSync(m.localPath, 'utf8'))
     assert.deepEqual(local.groups.map(g => g.id).sort(), ['a', 'b'])
@@ -167,7 +170,8 @@ test('a Workspace whose directory carries a project document is adopted by the n
     // is superseded, while every other Workspace is untouched.
     assert.deepEqual(body.value.groups.map(entry => entry.id), ['a', 'from-git'])
     const local = JSON.parse(readFileSync(m.localPath, 'utf8'))
-    assert.deepEqual(local.groups.map(g => g.id), ['a'])
+    assert.deepEqual(local.groups.map(g => g.id), ['a', 'from-git'])
+    assert.deepEqual(local.sessionPrompts, { s1: 'A prompt', s9: 'Shared' })
   } finally {
     m.restore()
   }
@@ -186,6 +190,69 @@ test('an unreadable project document is logged and never hides other groups', as
     assert.deepEqual(body.value.groups.map(entry => entry.id), ['a', 'b'])
     assert.equal(host.warnings.length, 1)
     assert.match(String(host.warnings[0][0]), /project document/)
+  } finally {
+    m.restore()
+  }
+})
+
+test('a mutation retries project adoption before looking up a group', async () => {
+  const m = machine()
+  try {
+    // Use a Workspace path beneath a plain file to simulate an unreadable
+    // project store, then replace it with a valid project record.
+    writeFileSync(join(m.projectB, 'marker'), 'not a directory')
+    const host = fakeHost(workspaces(m))
+    apply(host.ctx)
+    const originalWorkspaces = workspaces(m)
+    const broken = originalWorkspaces.map(entry => (entry.id === 'ws-b'
+      ? { ...entry, path: join(m.projectB, 'marker', 'project') }
+      : entry))
+    host.ctx.get = name => (name === 'workspaceRegistry' ? { list: () => broken } : undefined)
+    const initial = await post(host.route(), { op: 'state' })
+    assert.deepEqual(initial.body.value.groups.map(entry => entry.id), ['a', 'b'])
+    assert.deepEqual(initial.body.value.persistence, [])
+
+    // Restore the valid Workspace path after its project file is populated.
+    // The mutation must retry adoption before looking up the group id.
+    const project = projectStorePath(m.projectB)
+    mkdirSync(join(project, '..'), { recursive: true })
+    writeFileSync(project, JSON.stringify({
+      version: 4, groups: [group('project-only', 'ws-b', ['s9'])], sessionPrompts: {}, executions: [],
+    }))
+    host.ctx.get = name => (name === 'workspaceRegistry' ? { list: () => originalWorkspaces } : undefined)
+    // The group is not in the machine-local fallback. Without re-adoption this
+    // exact request fails with `group project-only does not exist`.
+    const expanded = await post(host.route(), { op: 'setExpanded', id: 'project-only', expanded: true })
+    assert.equal(expanded.body.ok, true)
+    assert.deepEqual(expanded.body.value.persistence, ['ws-b'])
+    assert.equal(expanded.body.value.groups.find(entry => entry.id === 'project-only').expanded, true)
+    const saved = await new ProjectStore(m.projectB).read()
+    assert.deepEqual(saved.groups[0].sessionIds, [])
+    assert.deepEqual(JSON.parse(readFileSync(m.localPath, 'utf8')).groups.find(entry => entry.id === 'project-only').sessionIds, ['s9'])
+  } finally {
+    m.restore()
+  }
+})
+
+test('a failed project inspection fences writes instead of saving a stale local fallback', async () => {
+  const m = machine()
+  try {
+    mkdirSync(projectStorePath(m.projectB), { recursive: true })
+    const host = fakeHost(workspaces(m))
+    apply(host.ctx)
+    const initial = await post(host.route(), { op: 'state' })
+    assert.equal(initial.body.ok, true, 'reads retain their tolerant fallback')
+    const localBefore = readFileSync(m.localPath, 'utf8')
+    const expanded = await post(host.route(), { op: 'setExpanded', id: 'b', expanded: true })
+    assert.equal(expanded.body.ok, false)
+    assert.equal(readFileSync(m.localPath, 'utf8'), localBefore)
+
+    const enabled = await post(host.route(), {
+      op: 'setPersistence', workspaceId: 'ws-b', path: m.projectB, enabled: true,
+    })
+    assert.equal(enabled.body.ok, false)
+    assert.equal(existsSync(join(m.projectB, '.dsh', 'dsh-workspace-magic', 'manifest.json')), false)
+    assert.equal(readFileSync(m.localPath, 'utf8'), localBefore)
   } finally {
     m.restore()
   }
@@ -262,6 +329,89 @@ test('a group directory is optional, persisted on create and edit, and can be cl
       op: 'editGroup', id: withDirectory.id, name: 'Docs', prompt: '', directory: '',
     })
     assert.equal(cleared.body.value.groups.find(entry => entry.id === withDirectory.id).directory, '')
+  } finally {
+    m.restore()
+  }
+})
+
+test('a directory inside the Workspace is saved relative to it, on create and edit', async () => {
+  const m = machine()
+  try {
+    const host = fakeHost(workspaces(m))
+    apply(host.ctx)
+    const created = await post(host.route(), {
+      op: 'createGroup', workspaceId: 'ws-a', name: 'Inside', directory: `  ${join(m.projectA, 'docs')}  `,
+    })
+    assert.equal(created.body.ok, true)
+    const inside = created.body.value.groups.find(entry => entry.name === 'Inside')
+    assert.equal(inside.directory, './docs', 'the Workspace prefix is replaced by ./')
+
+    const root = await post(host.route(), { op: 'createGroup', workspaceId: 'ws-a', name: 'Root', directory: m.projectA })
+    assert.equal(root.body.value.groups.find(entry => entry.name === 'Root').directory, '.', 'the root itself is a dot, not "no directory"')
+
+    const outside = await post(host.route(), { op: 'createGroup', workspaceId: 'ws-a', name: 'Outside', directory: join(m.root, 'elsewhere') })
+    assert.equal(outside.body.value.groups.find(entry => entry.name === 'Outside').directory, join(m.root, 'elsewhere'), 'a directory outside the Workspace stays absolute')
+
+    const edited = await post(host.route(), {
+      op: 'editGroup', id: inside.id, name: 'Inside', prompt: '', directory: join(m.projectA, 'apps', 'web'),
+    })
+    assert.equal(edited.body.value.groups.find(entry => entry.id === inside.id).directory, './apps/web')
+
+    // The saved document carries the same value the response reported.
+    const local = JSON.parse(readFileSync(m.localPath, 'utf8'))
+    assert.equal(local.groups.find(entry => entry.id === inside.id).directory, './apps/web')
+    assert.equal(local.groups.find(entry => entry.name === 'Root').directory, '.')
+  } finally {
+    m.restore()
+  }
+})
+
+test('a project-backed Workspace writes the relative directory into its project record', async () => {
+  const m = machine()
+  try {
+    const host = fakeHost(workspaces(m))
+    apply(host.ctx)
+    await post(host.route(), { op: 'setPersistence', workspaceId: 'ws-a', path: m.projectA, enabled: true })
+    const created = await post(host.route(), {
+      op: 'createGroup', workspaceId: 'ws-a', name: 'Docs', directory: join(m.projectA, 'docs'),
+    })
+    assert.equal(created.body.value.groups.find(entry => entry.name === 'Docs').directory, './docs')
+    // The record that travels with the project is machine-independent.
+    const saved = await new ProjectStore(m.projectA).read()
+    assert.equal(saved.groups.find(entry => entry.name === 'Docs').directory, './docs')
+    const records = join(m.projectA, '.dsh', 'dsh-workspace-magic', 'groups')
+    const record = readdirSync(records).map(name => readFileSync(join(records, name), 'utf8'))
+      .find(text => text.includes('"name": "Docs"'))
+    assert.match(record, /"directory": "\.\/docs"/)
+  } finally {
+    m.restore()
+  }
+})
+
+test('directoryList takes a relative group directory against its Workspace', async () => {
+  const m = machine()
+  try {
+    mkdirSync(join(m.projectA, 'docs', 'guide'), { recursive: true })
+    const host = fakeHost(workspaces(m))
+    apply(host.ctx)
+    // Re-opening Browse on a saved `./docs` starts inside the Workspace.
+    const relative = await post(host.route(), { op: 'directoryList', path: './docs', workspaceId: 'ws-a' })
+    assert.equal(relative.body.ok, true)
+    assert.equal(relative.body.value.listing.path, join(m.projectA, 'docs'))
+    assert.deepEqual(relative.body.value.listing.entries.map(entry => entry.name), ['guide'])
+    const root = await post(host.route(), { op: 'directoryList', path: '.', workspaceId: 'ws-a' })
+    assert.equal(root.body.value.listing.path, m.projectA)
+    // Other Workspaces are not confused with the named one, and an unnamed
+    // Workspace leaves the relative path for the lister to refuse as before.
+    const other = await post(host.route(), { op: 'directoryList', path: './docs', workspaceId: 'ws-b' })
+    assert.equal(other.body.ok, false)
+    assert.equal(other.body.code, 'unreadable')
+    const unnamed = await post(host.route(), { op: 'directoryList', path: './docs' })
+    assert.equal(unnamed.body.ok, false)
+    assert.equal(unnamed.body.code, 'unreadable')
+    // An absolute path never needs a Workspace.
+    const absolute = await post(host.route(), { op: 'directoryList', path: join(m.projectA, 'docs') })
+    assert.equal(absolute.body.value.listing.path, join(m.projectA, 'docs'))
   } finally {
     m.restore()
   }

@@ -16,12 +16,12 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { MAX_RETAINED_RUNS, readRun, startBackgroundRun } from './executions.js'
 import { readFileSync } from 'node:fs'
 import { mkdir, readdir, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { WorkspaceStore } from './store.js'
+import { createTerminalManager } from './terminal.js'
 
 /** Absolute route the browser half calls. */
 const ROUTE_PATH = '/api/workspace-magic'
@@ -108,6 +108,32 @@ function optionalText(value, field, max) {
   if (typeof value !== 'string') throw new OpError('invalid-argument', `${field} must be a string`)
   if (value.length > max) throw new OpError('invalid-argument', `${field} exceeds ${max} characters`)
   return value
+}
+
+/**
+ * Express a group directory relative to its Workspace root when the typed
+ * absolute path lies inside that root, so a project-persisted group still
+ * points at the same folder after a clone at another path. The Workspace
+ * root itself becomes `.`, a child becomes `./<child>` with forward slashes
+ * on every platform. Everything else — an empty value, an input already
+ * relative, an unknown root, or a directory outside the root (a parent, a
+ * sibling, another drive) — is returned exactly as given.
+ * @param {string} directory - the trimmed directory as the user entered it.
+ * @param {string | undefined} workspacePath - absolute Workspace directory, when known.
+ * @param {{isAbsolute: (p: string) => boolean, relative: (from: string, to: string) => string, sep: string}} [paths]
+ *   platform path functions; tests pass `path.win32`.
+ * @returns {string} the stored form of the directory.
+ */
+export function toWorkspaceRelative(directory, workspacePath, paths = { isAbsolute, relative, sep }) {
+  if (directory === '') return directory
+  if (typeof workspacePath !== 'string' || workspacePath === '') return directory
+  if (!paths.isAbsolute(directory)) return directory
+  const child = paths.relative(workspacePath, directory)
+  if (child === '') return '.'
+  // `relative` answers with an absolute path across Windows drives and with
+  // `..` segments for anything above the root; neither lies inside it.
+  if (paths.isAbsolute(child) || child === '..' || child.startsWith(`..${paths.sep}`)) return directory
+  return `./${child.split(paths.sep).join('/')}`
 }
 
 /**
@@ -235,7 +261,7 @@ const OPERATIONS = {
     const prompt = optionalText(payload.prompt, 'prompt', MAX_PROMPT_LENGTH)
     const directory = optionalText(payload.directory, 'directory', MAX_DIRECTORY_LENGTH).trim()
     return {
-      write: (document) => {
+      write: (document, context) => {
         // Nesting is optional: an absent or empty parentId places the group at
         // the top level of its Workspace.
         let parentId
@@ -253,7 +279,8 @@ const OPERATIONS = {
           parentId,
           name: requested,
           prompt,
-          directory,
+          // A directory inside the Workspace is stored relative to it.
+          directory: toWorkspaceRelative(directory, context.workspacePath?.(workspaceId)),
           sessionIds: [],
           createdAt: Date.now(),
           expanded: true,
@@ -265,7 +292,8 @@ const OPERATIONS = {
 
   /**
    * Edit one group's name and starter prompt in a single atomic write, so a
-   * rejected name never leaves the prompt half-applied.
+   * rejected name never leaves the prompt half-applied. The directory, when
+   * sent, is stored relative to the group's Workspace like on creation.
    */
   editGroup(payload) {
     const name = requireText(payload.name, 'name', MAX_NAME_LENGTH)
@@ -275,7 +303,7 @@ const OPERATIONS = {
       ? undefined
       : optionalText(payload.directory, 'directory', MAX_DIRECTORY_LENGTH).trim()
     return {
-      write: (document) => {
+      write: (document, context) => {
         const group = findGroup(document, payload.id)
         assertNameFree(document, group.workspaceId, name, group.id, group.parentId)
         return {
@@ -285,7 +313,9 @@ const OPERATIONS = {
               ...entry,
               name,
               prompt,
-              ...(directory === undefined ? {} : { directory }),
+              ...(directory === undefined
+                ? {}
+                : { directory: toWorkspaceRelative(directory, context.workspacePath?.(group.workspaceId)) }),
             }
             : entry)),
         }
@@ -498,37 +528,6 @@ const OPERATIONS = {
   },
 
   /**
-   * Start one background execution. `terminal` executions are driven by the
-   * browser (they need a live sidebar terminal), so the Host refuses them
-   * here with a clear code instead of silently doing nothing.
-   */
-  runExecution(payload) {
-    return {
-      run: async (document, context) => {
-        const execution = (document.executions ?? []).find(entry => entry.id === payload.id)
-        if (execution === undefined) throw new OpError('not-found', `execution ${payload.id} does not exist`)
-        if (execution.mode !== 'background') {
-          throw new OpError('not-background', 'this execution runs in the sidebar terminal, not in the background')
-        }
-        return { run: context.startBackgroundRun(execution) }
-      },
-    }
-  },
-
-  executionRun(payload) {
-    return {
-      run: async (_document, context) => {
-        if (typeof payload.runId !== 'string' || payload.runId === '') {
-          throw new OpError('invalid-argument', 'runId must be a string')
-        }
-        const run = context.getRun(payload.runId)
-        if (run === undefined) throw new OpError('not-found', `run ${payload.runId} does not exist`)
-        return { run }
-      },
-    }
-  },
-
-  /**
    * List one directory level for the execution editor's insert-file picker.
    * Both files and directories are returned, so the operator can insert either
    * a file's path or a folder's path into the command textarea.
@@ -607,12 +606,17 @@ const OPERATIONS = {
    * directories only, each with a `hidden` flag, plus the breadcrumb ancestry
    * and the home anchor. When the Host has composed the directory-picker
    * browse backend we delegate to it; a native-only deployment falls back to
-   * the Host filesystem so the in-app dialog still works.
+   * the Host filesystem so the in-app dialog still works. A relative `path`
+   * (a group directory saved as `./docs`) is taken against the Workspace
+   * named by `workspaceId`.
    */
   directoryList(payload) {
     return {
       run: async (_document, context) => ({
-        listing: await context.listDirectoryLevel(typeof payload.path === 'string' ? payload.path : undefined),
+        listing: await context.listDirectoryLevel(
+          typeof payload.path === 'string' ? payload.path : undefined,
+          typeof payload.workspaceId === 'string' ? payload.workspaceId : undefined,
+        ),
       }),
     }
   },
@@ -680,6 +684,89 @@ const OPERATIONS = {
   },
 }
 
+/**
+ * Track the wall-clock time of the newest committed Session event per Session.
+ *
+ * The native Session list `updatedAt` only moves when the user sends a prompt
+ * (`lastPromptAt`), so it misses assistant replies, tool calls, subagent
+ * results and other AI-driven activity. This tracker folds every committed
+ * `session/event`; for Sessions that were already cold (or existed before this
+ * plugin attached), the optional `sessionQuery` service supplies the log tail
+ * lazily, once per Session. Missing or unreadable history simply yields no
+ * extra timestamp; callers fall back to the native `updatedAt`.
+ */
+export function createSessionActivityTracker() {
+  /** sessionId → newest committed event time (epoch ms). */
+  const times = new Map()
+  /** Sessions whose history was already asked of `sessionQuery`, including misses. */
+  const asked = new Set()
+  /** In-flight history reads, one per Session. */
+  const reading = new Map()
+  let query
+
+  const note = (sessionId, time) => {
+    if (typeof sessionId !== 'string' || sessionId === '') return
+    if (!Number.isFinite(time)) return
+    const previous = times.get(sessionId)
+    if (previous === undefined || time > previous) times.set(sessionId, time)
+  }
+
+  const isPending = (sessionId) => reading.has(sessionId)
+
+  /**
+   * Start (or join) the one history read for a Session this tracker has not
+   * seen an event from yet. Never throws and never blocks the caller; the
+   * answer arrives on the next query once the read settles.
+   */
+  const request = (sessionId) => {
+    if (times.has(sessionId) || asked.has(sessionId) || typeof sessionId !== 'string' || sessionId === '') return
+    if (reading.has(sessionId)) return
+    const listEvents = query?.listEvents
+    if (typeof listEvents !== 'function') return
+    const promise = Promise.resolve()
+      .then(() => listEvents.call(query, sessionId))
+      .then((events) => {
+        for (const event of Array.isArray(events) ? events : []) note(sessionId, event?.time)
+      })
+      .catch(() => {})
+      .finally(() => {
+        reading.delete(sessionId)
+        asked.add(sessionId)
+      })
+    reading.set(sessionId, promise)
+  }
+
+  return {
+    /** Observe live Session events and forget disposed Sessions. */
+    attach(ctx) {
+      if (typeof ctx?.on !== 'function') return
+      ctx.on('session/event', (session, event) => { note(session?.id, event?.time) })
+      ctx.on('session/disposed', (session) => {
+        const id = session?.id
+        if (typeof id === 'string') {
+          times.delete(id)
+          asked.delete(id)
+        }
+      })
+    },
+    /** Wire the optional history provider used for cold-Session priming. */
+    setQuery(service) {
+      query = service
+      // A newly available provider can answer Sessions that were asked before
+      // it mounted; forget the misses so they may be primed once.
+      asked.clear()
+    },
+    /** Whether the optional query service is still the one this tracker uses. */
+    isCurrentQuery(service) { return query === service },
+    note,
+    request,
+    isPending,
+    /** Newest known committed event time, or null when none is known yet. */
+    latest(sessionId) { return times.get(sessionId) ?? null },
+    snapshot: () => Object.fromEntries(times),
+  }
+}
+
 /** Answer one JSON value. */
 function json(value, status = 200) {
   return new Response(JSON.stringify(value), {
@@ -694,7 +781,7 @@ function json(value, status = 200) {
  * @param {Request} request - POSTed JSON body naming one operation.
  * @returns {Promise<Response>} the JSON answer.
  */
-async function serve(store, request, context = runContext) {
+async function serve(store, request, context) {
   if (request.method !== 'POST') return json({ ok: false, code: 'method-not-allowed', message: 'use POST' }, 405)
   let body
   try {
@@ -705,6 +792,16 @@ async function serve(store, request, context = runContext) {
   if (typeof body !== 'object' || body === null || typeof body.op !== 'string') {
     return json({ ok: false, code: 'invalid-body', message: 'the body must name an operation' }, 400)
   }
+  // Terminals live above the group document, so their operations neither read
+  // nor return it. Keeping them off the document path matters: the browser
+  // polls them continuously, and every group answer carries every Workspace's
+  // groups and executions.
+  if (body.op.startsWith('terminal.')) {
+    return serveTerminal(body, context)
+  }
+  if (body.op === 'sessionActivity') {
+    return serveSessionActivity(body, context)
+  }
   const operation = OPERATIONS[body.op]
   if (operation === undefined) {
     return json({ ok: false, code: 'unknown-operation', message: `unknown operation ${body.op}` }, 400)
@@ -712,6 +809,7 @@ async function serve(store, request, context = runContext) {
   try {
     const prepared = operation(body)
     if (prepared.run !== undefined) {
+      if (body.op === 'setPersistence') await context.inspectWorkspaces({ strict: true })
       const document = await store.read()
       // The `state` operation inspects Workspaces, which can change the
       // document; publish what the run left behind, not the earlier read.
@@ -722,11 +820,79 @@ async function serve(store, request, context = runContext) {
       const document = await store.read()
       return json({ ok: true, value: stateValue(document, context) })
     }
-    await store.write(document => prepared.write(document))
+    // Project discovery must also fence writes. A `state` read can publish a
+    // machine-local fallback while a project store is temporarily unreadable;
+    // never save that fallback over the real records. Both writes and the
+    // persistence switch must retry adoption before changing any data.
+    await context.inspectWorkspaces({ strict: true })
+    await store.write(document => prepared.write(document, context))
     const document = await store.read()
     return json({ ok: true, value: stateValue(document, context) })
   } catch (error) {
     if (error instanceof OpError) return json({ ok: false, code: error.code, message: error.message }, 400)
+    throw error
+  }
+}
+
+/**
+ * Answer the latest committed event time for the requested Session ids.
+ * Deliberately separate from the group document: the browser refreshes it
+ * without reading or publishing groups. Unknown Sessions start one lazy
+ * history read and are reported as pending until it settles; the response
+ * itself never waits on cold log reads.
+ * @param {object} body - POSTed body naming `sessionActivity` and `sessionIds`.
+ * @param {object} context - Host context holding the session activity tracker.
+ * @returns {Promise<Response>} the JSON answer carrying `times` (id → epoch ms) and `pending`.
+ */
+async function serveSessionActivity(body, context) {
+  const tracker = context.sessionActivity?.()
+  if (tracker === undefined) return json({ ok: true, value: { times: {}, pending: false } })
+  const requested = Array.isArray(body.sessionIds) ? body.sessionIds : []
+  const ids = [...new Set(requested.filter(id => typeof id === 'string' && id !== ''))].slice(0, 2000)
+  const times = {}
+  let pending = false
+  for (const sessionId of ids) {
+    const time = tracker.latest(sessionId)
+    if (time !== null) {
+      times[sessionId] = time
+      continue
+    }
+    tracker.request(sessionId)
+    if (tracker.isPending(sessionId)) pending = true
+  }
+  return json({ ok: true, value: { times, pending } })
+}
+
+/**
+ * Answer one terminal operation without touching the group document.
+ * @param {object} body - POSTed body naming a `terminal.*` operation.
+ * @param {object} context - Host context holding the manager accessor.
+ * @returns {Promise<Response>} the JSON answer.
+ */
+async function serveTerminal(body, context) {
+  const manager = context.terminals?.()
+  if (manager === undefined) {
+    return json({ ok: false, code: 'terminal-unavailable', message: 'the terminal service is unavailable in this environment' }, 400)
+  }
+  const name = body.op.slice('terminal.'.length)
+  const methods = {
+    list: () => manager.list(),
+    create: () => manager.create(body),
+    read: () => manager.read(body),
+    write: () => manager.write(body),
+    resize: () => manager.resize(body),
+    close: () => manager.close(body),
+  }
+  const method = methods[name]
+  if (method === undefined) {
+    return json({ ok: false, code: 'unknown-operation', message: `unknown operation ${body.op}` }, 400)
+  }
+  try {
+    return json({ ok: true, value: await method() })
+  } catch (error) {
+    const code = typeof error?.code === 'string' ? error.code : 'terminal/error'
+    const message = error instanceof Error ? error.message : String(error)
+    if (typeof error?.code === 'string') return json({ ok: false, code, message }, 400)
     throw error
   }
 }
@@ -828,42 +994,55 @@ async function createDirectoryFallback(parent, name) {
 }
 
 /**
- * Background execution runs kept by the Host for the life of the process.
- * They are deliberately in memory: a run ends with the process it belongs to,
- * and the browser polls `executionRun` while its page is open to learn when a
- * run finished and show the completion notice.
- */
-const runs = new Map()
-
-const runContext = {
-  runs,
-  startBackgroundRun: execution => startBackgroundRun(execution, runs),
-  getRun: id => readRun(id, runs),
-}
-
-/**
  * Register the group endpoint and its durable store.
  * @param {object} ctx - Host plugin context.
  */
 export function apply(ctx) {
   const store = new WorkspaceStore(join(dshHome(), 'workspace-magic', 'groups.json'))
+  /** Application-wide terminal manager; assigned once the subprocess provider is active. */
+  let terminalManager
+  /** Per-Session last-event wall-clock times, fed by committed session events. */
+  const sessionActivity = createSessionActivityTracker()
+  sessionActivity.attach(ctx)
   const hostContext = {
-    ...runContext,
-    /** Adopt every registered Workspace whose directory carries a project document. */
-    inspectWorkspaces: async () => {
+    sessionActivity: () => sessionActivity,
+    /**
+     * The application-wide terminal manager, once the subprocess provider is
+     * active. Read through this closure on every request: the provider may
+     * activate after the route is registered, and may withdraw later.
+     */
+    terminals: () => terminalManager,
+    /**
+     * Adopt every registered Workspace whose directory carries a project
+     * document. Reads tolerate one broken store; writes require this scan to
+     * complete so a stale machine-local fallback can never replace it.
+     */
+    inspectWorkspaces: async ({ strict = false } = {}) => {
+      const fail = (error) => {
+        const reason = error instanceof Error ? error.message : String(error)
+        throw new OpError('project-unavailable', `cannot inspect project documents: ${reason}`)
+      }
       const registry = ctx.get('workspaceRegistry')
       let workspaces
       try {
         workspaces = registry?.list?.() ?? []
-      } catch {
+      } catch (error) {
         // The registry is still bootstrapping; the next request retries.
+        if (strict) fail(error)
         workspaces = []
       }
       for (const workspace of workspaces) {
         if (typeof workspace?.id !== 'string' || typeof workspace?.path !== 'string') continue
+        // Already adopted stores are reloaded too: a legacy sessions/ folder
+        // restored by Git or an older plugin must be migrated and removed
+        // again instead of surviving until the next restart.
         try {
           await store.inspectWorkspace(workspace.id, workspace.path)
         } catch (error) {
+          if (strict) {
+            const reason = error instanceof Error ? error.message : String(error)
+            throw new OpError('project-unavailable', `cannot read the project document of ${workspace.path}: ${reason}`)
+          }
           // One unreadable project document must not hide every other
           // Workspace's groups; say so and keep the local copy in charge.
           ctx.logger.warn(`workspace-magic: reading the project document of ${workspace.path} failed`, error)
@@ -872,7 +1051,29 @@ export function apply(ctx) {
     },
     persistence: () => store.projectWorkspaces(),
     setPersistence: (workspaceId, path, enabled) => store.setPersistence(workspaceId, path, enabled),
-    listDirectoryLevel: async (path) => {
+    /**
+     * Absolute directory of one registered Workspace, read from the registry
+     * on every call so a Workspace added while the app runs is known at once.
+     * Undefined while the registry cannot say, in which case a group
+     * directory keeps the absolute spelling the user typed.
+     */
+    workspacePath: (workspaceId) => {
+      let workspaces
+      try {
+        workspaces = ctx.get('workspaceRegistry')?.list?.() ?? []
+      } catch {
+        return undefined
+      }
+      const path = workspaces.find(entry => entry?.id === workspaceId)?.path
+      return typeof path === 'string' && path !== '' ? path : undefined
+    },
+    /**
+     * List one directory level. A relative request that is not a home
+     * shorthand (a group directory saved as `./docs` or `.`) is taken
+     * against its Workspace root: the lister, like the picker behind it,
+     * only accepts absolute paths.
+     */
+    listDirectoryLevel: async (path, workspaceId) => {
       const picker = ctx.get('directoryPicker')
       let capability
       try {
@@ -880,7 +1081,11 @@ export function apply(ctx) {
       } catch {
         capability = undefined
       }
-      const requested = typeof path === 'string' && path.trim() !== '' ? path.trim() : undefined
+      let requested = typeof path === 'string' && path.trim() !== '' ? path.trim() : undefined
+      if (requested !== undefined && !isAbsolute(requested) && !requested.startsWith('~')) {
+        const root = hostContext.workspacePath(workspaceId)
+        if (root !== undefined) requested = resolve(root, requested)
+      }
       if (capability?.kind === 'browse') {
         const listing = await capability.list(requested)
         return {
@@ -936,6 +1141,32 @@ export function apply(ctx) {
     // the difference between "not yet registered" and "never registered" is
     // invisible from a 404 alone; one line per activation settles it.
     scope.logger.debug(`workspace-magic: serving ${ROUTE_PATH}`)
+  })
+
+  // Session history supplies the cold-start baseline for last-event times.
+  // The optional service may activate after this plugin; live `session/event`
+  // observation above needs no async setup and keeps warm Sessions current.
+  ctx.inject(['sessionQuery'], (scope) => {
+    const service = scope.sessionQuery
+    sessionActivity.setQuery(service)
+    scope.effect?.(() => () => {
+      if (sessionActivity.isCurrentQuery(service)) sessionActivity.setQuery(undefined)
+    }, 'workspace-magic: session activity query')
+  })
+
+  // The terminal dock needs a real PTY, which the subprocess provider
+  // allocates. Declaring it defers the manager until a provider is active and
+  // withdraws it (terminating every PTY) when the provider goes away. A
+  // composition without one simply keeps the terminal unavailable.
+  ctx.inject(['subprocess'], (scope) => {
+    const subprocess = scope.subprocess ?? scope.get?.('subprocess')
+    if (subprocess === undefined) return
+    terminalManager = createTerminalManager(subprocess, scope.logger ?? ctx.logger)
+    scope.effect(() => async () => {
+      const manager = terminalManager
+      terminalManager = undefined
+      await manager?.dispose?.()
+    }, 'workspace-magic: global terminals')
   })
 
   // A Session started from a group carries the concatenated group prompt as a
