@@ -73,6 +73,44 @@ test('cold or previously existing Sessions are primed once through sessionQuery'
   assert.equal(calls, 1, 'a primed Session never re-reads its whole history')
 })
 
+test('an explicit inspection refresh re-reads a previously cached Session', async () => {
+  const tracker = createSessionActivityTracker()
+  let latest = NOW - 10 * 60_000
+  let calls = 0
+  tracker.setQuery({
+    listEvents: async () => {
+      calls += 1
+      return [{ type: 'assistant/message', time: latest }]
+    },
+  })
+  tracker.request('s1')
+  await new Promise(resolve => setImmediate(resolve))
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(tracker.latest('s1'), NOW - 10 * 60_000)
+  latest = NOW - 60_000
+  assert.equal(await tracker.refresh('s1'), NOW - 60_000,
+    'inspection refreshes real events without inventing a view-time activity')
+  assert.ok(tracker.viewedAt('s1') >= Date.now() - 1_000,
+    'the first delivery view is retained independently for row display')
+  assert.equal(tracker.latest('s1'), NOW - 60_000,
+    'the ordinary poll remains free of the delivery-view timestamp')
+  assert.equal(calls, 2, 'the forced refresh bypasses the one-time cold-start cache')
+})
+
+test('a forced refresh does not mistake a background cold read for its own read', async () => {
+  const tracker = createSessionActivityTracker()
+  let calls = 0
+  tracker.setQuery({
+    listEvents: async () => {
+      calls += 1
+      return [{ type: 'assistant/message', time: calls === 1 ? NOW - 60_000 : NOW - 15_000 }]
+    },
+  })
+  tracker.request('s1')
+  assert.equal(await tracker.refresh('s1'), NOW - 15_000)
+  assert.equal(calls, 2)
+})
+
 test('a failed history read is non-fatal and does not invent a timestamp', async () => {
   const tracker = createSessionActivityTracker()
   tracker.setQuery({ listEvents: async () => { throw new Error('unreadable') } })
@@ -134,8 +172,12 @@ test('the Host serves sessionActivity without touching the group document', asyn
         run(scope)
       },
     }
+    let coldReads = 0
     queryService = {
-      listEvents: async (sessionId) => [{ type: 'assistant/message', time: NOW - 60_000 }],
+      listEvents: async (sessionId) => {
+        coldReads += 1
+        return [{ type: 'assistant/message', time: coldReads === 1 ? NOW - 60_000 : NOW - 15_000 }]
+      },
     }
     apply(ctx)
     assert.ok(route, 'the Host route is registered')
@@ -162,8 +204,20 @@ test('the Host serves sessionActivity without touching the group document', asyn
     const cold = await post({ op: 'sessionActivity', sessionIds: ['live', 'cold'] })
     assert.equal(cold.value.times.cold, NOW - 60_000, 'the primed cold baseline is served on the next query')
     assert.equal(cold.value.pending, false)
-    assert.deepEqual(Object.keys(cold.value).sort(), ['pending', 'times'],
-      'the activity answer carries only timestamps, never the group document')
+    assert.deepEqual(Object.keys(cold.value).sort(), ['pending', 'times', 'viewTimes'],
+      'the answer carries separated timestamps, never the group document')
+    const refreshed = await post({ op: 'sessionActivity', sessionIds: ['cold'], refresh: true })
+    assert.equal(refreshed.ok, true)
+    assert.equal(refreshed.value.times.cold, NOW - 15_000,
+      'the forced refresh returns only real committed-event activity')
+    assert.ok(refreshed.value.viewTimes.cold >= Date.now() - 1_000,
+      'the independent view time is returned for display')
+    assert.equal(coldReads, 2, 'refresh bypasses the cold-start cache')
+    const polled = await post({ op: 'sessionActivity', sessionIds: ['cold'] })
+    assert.equal(polled.value.times.cold, NOW - 15_000,
+      'the next poll cannot reintroduce the view time into activity')
+    assert.equal(polled.value.viewTimes.cold, refreshed.value.viewTimes.cold,
+      'the first delivery-view display timestamp remains stable')
   } finally {
     for (const [name, value] of Object.entries(previous)) {
       if (value === undefined) delete process.env[name]

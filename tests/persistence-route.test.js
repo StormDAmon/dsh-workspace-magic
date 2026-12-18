@@ -76,7 +76,7 @@ function machine() {
   const projectB = join(root, 'b')
   mkdirSync(projectB, { recursive: true })
   return {
-    root, localPath, projectA, projectB,
+    root, home, localPath, projectA, projectB,
     restore: () => {
       for (const [name, value] of Object.entries(previous)) {
         if (value === undefined) delete process.env[name]
@@ -228,6 +228,7 @@ test('a mutation retries project adoption before looking up a group', async () =
     assert.equal(expanded.body.value.groups.find(entry => entry.id === 'project-only').expanded, true)
     const saved = await new ProjectStore(m.projectB).read()
     assert.deepEqual(saved.groups[0].sessionIds, [])
+    assert.equal(Object.hasOwn(JSON.parse(readFileSync(join(m.projectB, '.dsh', 'dsh-workspace-magic', 'groups', 'project-only.json'), 'utf8')), 'expanded'), false)
     assert.deepEqual(JSON.parse(readFileSync(m.localPath, 'utf8')).groups.find(entry => entry.id === 'project-only').sessionIds, ['s9'])
   } finally {
     m.restore()
@@ -412,6 +413,35 @@ test('directoryList takes a relative group directory against its Workspace', asy
     // An absolute path never needs a Workspace.
     const absolute = await post(host.route(), { op: 'directoryList', path: join(m.projectA, 'docs') })
     assert.equal(absolute.body.value.listing.path, join(m.projectA, 'docs'))
+  } finally {
+    m.restore()
+  }
+})
+
+test('directoryList defaults an empty group directory to its Workspace root', async () => {
+  const m = machine()
+  try {
+    mkdirSync(join(m.projectA, 'docs'), { recursive: true })
+    mkdirSync(join(m.projectB, 'api'), { recursive: true })
+    const host = fakeHost(workspaces(m))
+    apply(host.ctx)
+
+    const omitted = await post(host.route(), { op: 'directoryList', workspaceId: 'ws-a' })
+    assert.equal(omitted.body.ok, true)
+    assert.equal(omitted.body.value.listing.path, m.projectA)
+    assert.deepEqual(omitted.body.value.listing.entries.map(entry => entry.name), ['docs'])
+
+    // An input containing only spaces is empty too, and must use the named
+    // Workspace rather than the first registered one or the user's home.
+    const blank = await post(host.route(), { op: 'directoryList', path: '   ', workspaceId: 'ws-b' })
+    assert.equal(blank.body.ok, true)
+    assert.equal(blank.body.value.listing.path, m.projectB)
+    assert.deepEqual(blank.body.value.listing.entries.map(entry => entry.name), ['api'])
+
+    // Execution editors do not name a Workspace and retain the home default.
+    const withoutWorkspace = await post(host.route(), { op: 'directoryList' })
+    assert.equal(withoutWorkspace.body.ok, true)
+    assert.equal(withoutWorkspace.body.value.listing.path, m.home)
   } finally {
     m.restore()
   }

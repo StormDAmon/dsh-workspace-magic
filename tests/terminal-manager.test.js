@@ -177,6 +177,8 @@ test('close terminates, is idempotent, and dispose ends every terminal', async (
   assert.deepEqual(manager.list().map(entry => entry.id), [first.id, second.id])
 
   assert.deepEqual(await manager.close({ id: first.id }), { closed: true })
+  // Close returns immediately; the actual kill runs in the background.
+  await new Promise(resolve => setImmediate(resolve))
   assert.equal(handles[0].handle.terminated, 1)
   assert.deepEqual(await manager.close({ id: first.id }), { closed: false })
   assert.equal(handles[0].handle.terminated, 1, 'closing an unknown id does not touch any process')

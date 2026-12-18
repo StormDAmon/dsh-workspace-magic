@@ -3,9 +3,9 @@ import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import vm from 'node:vm'
 
-// "Activity first" must treat the selected Session as fold protection only,
-// never as an ordering reason: clicking a row keeps every row in place, and
-// the selected row leads only when it is active apart from being selected.
+// "Activity first" must treat selection as fold protection only, never as an
+// ordering reason: clicking a row keeps every idle row in place, while real
+// activity continues to lead whether or not its Session is selected.
 // Exercise the real ordering partition without React or a browser DOM.
 const client = readFileSync(new URL('../src/client.js', import.meta.url), 'utf8')
 
@@ -16,17 +16,17 @@ test('ordering partitions by activity apart from the selected row', () => {
   assert.ok(partition, 'orderTopicSessionsNow remains available in the browser bundle')
   assert.doesNotMatch(partition[0], /activeSessionIds\.has/,
     'the ordering partition must not read the selection-bearing activity set')
-  assert.match(partition[0], /otherActiveSessionIds\.has\(sessionId\)/,
-    'the ordering partition reads the selection-free activity set')
+  assert.match(partition[0], /intrinsicActiveSessionIds\.has\(sessionId\)/,
+    'the ordering partition reads activity independently of selection')
 })
 
-test('the selection-free activity set is the full set minus the selected row', () => {
+test('the ordering activity set ignores only the selection branch', () => {
   const derived = client.match(
-    /const otherActiveSessionIds = useMemo\(\(\) => \{[\s\S]*?\}, \[activeSessionIds, currentId\]\)/,
+    /const intrinsicActiveSessionIds = useMemo\(\(\) => \{[\s\S]*?\}, \[statusMap, byId, list, archivedSet, activityNow, sessionEventTimes\]\)/,
   )
-  assert.ok(derived, 'otherActiveSessionIds derives from activeSessionIds')
-  assert.match(derived[0], /ids\.delete\(currentId\)/,
-    'the selected row is removed from the ordering set')
+  assert.ok(derived, 'ordering activity is derived independently of currentId')
+  assert.match(derived[0], /isActiveSession\(sessionId, false\)/,
+    'only the selection shortcut is disabled; every real activity rule remains')
 })
 
 test('fold protection still treats the selected row as active', () => {
@@ -35,11 +35,67 @@ test('fold protection still treats the selected row as active', () => {
   assert.match(client, /const foldsAway = \(sessionId\) => !activeSessionIds\.has\(sessionId\)/,
     'the inactive-row fold keeps the full activity set')
   assert.match(client,
-    /const isActiveSession = \(sessionId\) => \{[\s\S]*?if \(sessionId === currentId\) return true/,
+    /const isActiveSession = \(sessionId, includeSelection = true\) => \{[\s\S]*?if \(includeSelection && sessionId === currentId\) return true/,
     'the selected Session stays active for folding and the keep rules')
 })
 
-function orderScope({ order = 'active', otherActive = [], sessions = {} } = {}) {
+function activityScope({ currentId, sessions = {}, statuses = {}, eventTimes = {} }) {
+  const predicate = client.match(
+    /^      const isActiveSession = \(sessionId, includeSelection = true\) => \{[\s\S]*?^      \}$/m,
+  )[0]
+  const intrinsic = client.match(
+    /^      const intrinsicActiveSessionIds = useMemo\([\s\S]*?^      \}, \[statusMap, byId, list, archivedSet, activityNow, sessionEventTimes\]\)/m,
+  )[0]
+  const scope = {
+    byId: sessions,
+    currentId,
+    activityNow: 10_000_000,
+    sessionEventTimes: eventTimes,
+    archivedSet: new Set(),
+    statusMap: new Map(Object.entries(statuses)),
+    list: {},
+    useMemo: calculate => calculate(),
+    statusOf: id => statuses[id],
+    runningChildCount: () => 0,
+    recentlyUpdated: (at, now) => Number.isFinite(at) && now - at < 300_000,
+    effectiveUpdatedAt: id => Math.max(sessions[id]?.updatedAt ?? 0, eventTimes[id] ?? 0),
+  }
+  const foldDefinition = [
+    'const activeSessionIds = new Set(intrinsicActiveSessionIds);',
+    'if (currentId !== undefined) activeSessionIds.add(currentId);',
+  ].join('\n')
+  return vm.runInNewContext(
+    `${predicate}\n${intrinsic}\n${foldDefinition}\n({ intrinsicActiveSessionIds, activeSessionIds })`,
+    scope,
+  )
+}
+
+test('switching two idle Sessions A to B to A preserves their stored positions', () => {
+  const sessions = { a: { updatedAt: 100 }, b: { updatedAt: 90 } }
+  const order = orderScope({ sessions })
+  for (const currentId of ['a', 'b', 'a']) {
+    const { intrinsicActiveSessionIds, activeSessionIds } = activityScope({ currentId, sessions })
+    assert.deepEqual([...intrinsicActiveSessionIds], [], 'idle rows gain no ordering activity')
+    assert.deepEqual([...activeSessionIds], [currentId], 'selection still protects the viewed row from folding')
+    assert.deepEqual(order(['a', 'b'], intrinsicActiveSessionIds), ['a', 'b'])
+  }
+})
+
+test('selection never removes real activity from the ordering partition', () => {
+  const sessions = { selected: { updatedAt: 9_900_000 }, idle: { updatedAt: 100 } }
+  for (const statuses of [
+    {},
+    { selected: { running: true } },
+    { selected: { pendingInteraction: 'approval' } },
+    { selected: { completionUnread: true } },
+  ]) {
+    const { intrinsicActiveSessionIds } = activityScope({ currentId: 'selected', sessions, statuses })
+    assert.ok(intrinsicActiveSessionIds.has('selected'),
+      `selected Session remains intrinsically active for ${JSON.stringify(statuses.selected ?? { recent: true })}`)
+  }
+})
+
+function orderScope({ order = 'active', intrinsicActive = [], sessions = {} } = {}) {
   const definition = client.match(
     /^      const orderTopicSessionsNow = \(sessionIds\) => \{[\s\S]*?^      \}$/m,
   )[0]
@@ -53,11 +109,14 @@ function orderScope({ order = 'active', otherActive = [], sessions = {} } = {}) 
   const scope = {
     byId: sessions,
     orderMode: order,
-    otherActiveSessionIds: new Set(otherActive),
+    intrinsicActiveSessionIds: new Set(intrinsicActive),
   }
   const run = vm.runInNewContext(`${byUpdatedAt}\n${definition}\norderTopicSessionsNow`, scope)
   // The VM realm's arrays fail deepStrictEqual's prototype check; copy to host.
-  return sessionIds => [...run(sessionIds)]
+  return (sessionIds, activeIds) => {
+    if (activeIds !== undefined) scope.intrinsicActiveSessionIds = activeIds
+    return [...run(sessionIds)]
+  }
 }
 
 const talks = {
@@ -69,7 +128,7 @@ const talks = {
 }
 
 test('a merely selected Session keeps its natural row position', () => {
-  const order = orderScope({ otherActive: ['work', 'fresh'], sessions: talks })
+  const order = orderScope({ intrinsicActive: ['work', 'fresh'], sessions: talks })
   assert.deepEqual(
     order(['idle1', 'sel', 'work', 'idle2', 'fresh']),
     ['work', 'fresh', 'idle1', 'sel', 'idle2'],
@@ -78,7 +137,7 @@ test('a merely selected Session keeps its natural row position', () => {
 })
 
 test('a selected Session that is also active still leads', () => {
-  const order = orderScope({ otherActive: ['sel', 'work'], sessions: talks })
+  const order = orderScope({ intrinsicActive: ['sel', 'work'], sessions: talks })
   assert.deepEqual(
     order(['idle1', 'sel', 'work', 'idle2']),
     ['sel', 'work', 'idle1', 'idle2'],
@@ -87,13 +146,13 @@ test('a selected Session that is also active still leads', () => {
 })
 
 test('manual and updated orderings keep their existing behavior', () => {
-  const manual = orderScope({ order: 'manual', otherActive: ['work'], sessions: talks })
+  const manual = orderScope({ order: 'manual', intrinsicActive: ['work'], sessions: talks })
   assert.deepEqual(
     manual(['idle1', 'sel', 'work', 'idle2']),
     ['idle1', 'sel', 'work', 'idle2'],
     'manual keeps the stored order',
   )
-  const updated = orderScope({ order: 'updated', otherActive: ['work'], sessions: talks })
+  const updated = orderScope({ order: 'updated', intrinsicActive: ['work'], sessions: talks })
   assert.deepEqual(
     updated(['idle1', 'sel', 'work', 'idle2']),
     ['work', 'sel', 'idle2', 'idle1'],

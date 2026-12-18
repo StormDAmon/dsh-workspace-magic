@@ -608,7 +608,8 @@ const OPERATIONS = {
    * browse backend we delegate to it; a native-only deployment falls back to
    * the Host filesystem so the in-app dialog still works. A relative `path`
    * (a group directory saved as `./docs`) is taken against the Workspace
-   * named by `workspaceId`.
+   * named by `workspaceId`. An empty group directory starts at that
+   * Workspace root; without a known root it retains the lister's home default.
    */
   directoryList(payload) {
     return {
@@ -698,6 +699,8 @@ const OPERATIONS = {
 export function createSessionActivityTracker() {
   /** sessionId → newest committed event time (epoch ms). */
   const times = new Map()
+  /** sessionId → first unread-delivery view, returned separately from activity. */
+  const viewTimes = new Map()
   /** Sessions whose history was already asked of `sessionQuery`, including misses. */
   const asked = new Set()
   /** In-flight history reads, one per Session. */
@@ -736,6 +739,40 @@ export function createSessionActivityTracker() {
     reading.set(sessionId, promise)
   }
 
+  /** Re-read a Session log after its first unread-delivery view. */
+  const refresh = async (sessionId) => {
+    if (typeof sessionId !== 'string' || sessionId === '') return null
+    // Viewing is not Session activity. The browser keeps its delivery-view
+    // time separately for display; the Host copy survives a page reload. This
+    // activity tracker carries committed events only, so this answer and later
+    // polls cannot move the row through inspection.
+    if (!viewTimes.has(sessionId)) viewTimes.set(sessionId, Date.now())
+    const listEvents = query?.listEvents
+    if (typeof listEvents !== 'function') return times.get(sessionId) ?? null
+    // A background cold-start read may satisfy `request`, but it is not a
+    // forced refresh. A forced call joins only another forced read, so its
+    // answer cannot merely replay the cache established by that background
+    // request.
+    const currentRead = reading.get(sessionId)
+    if (currentRead?.forced === true) {
+      await currentRead
+      return times.get(sessionId) ?? null
+    }
+    if (currentRead !== undefined) await currentRead
+    const promise = Promise.resolve()
+      .then(() => listEvents.call(query, sessionId))
+      .then((events) => {
+        for (const event of Array.isArray(events) ? events : []) note(sessionId, event?.time)
+      })
+      .catch(() => {})
+      .finally(() => { reading.delete(sessionId) })
+    promise.forced = true
+    reading.set(sessionId, promise)
+    await promise
+    asked.add(sessionId)
+    return times.get(sessionId) ?? null
+  }
+
   return {
     /** Observe live Session events and forget disposed Sessions. */
     attach(ctx) {
@@ -745,6 +782,7 @@ export function createSessionActivityTracker() {
         const id = session?.id
         if (typeof id === 'string') {
           times.delete(id)
+          viewTimes.delete(id)
           asked.delete(id)
         }
       })
@@ -760,6 +798,8 @@ export function createSessionActivityTracker() {
     isCurrentQuery(service) { return query === service },
     note,
     request,
+    refresh,
+    viewedAt(sessionId) { return viewTimes.get(sessionId) ?? null },
     isPending,
     /** Newest known committed event time, or null when none is known yet. */
     latest(sessionId) { return times.get(sessionId) ?? null },
@@ -850,8 +890,19 @@ async function serveSessionActivity(body, context) {
   const requested = Array.isArray(body.sessionIds) ? body.sessionIds : []
   const ids = [...new Set(requested.filter(id => typeof id === 'string' && id !== ''))].slice(0, 2000)
   const times = {}
+  const viewTimes = {}
   let pending = false
   for (const sessionId of ids) {
+    if (body.refresh === true) {
+      const time = await tracker.refresh(sessionId)
+      if (time !== null) times[sessionId] = time
+      const viewedAt = tracker.viewedAt(sessionId)
+      if (viewedAt !== null) viewTimes[sessionId] = viewedAt
+      if (tracker.isPending(sessionId)) pending = true
+      continue
+    }
+    const viewedAt = tracker.viewedAt(sessionId)
+    if (viewedAt !== null) viewTimes[sessionId] = viewedAt
     const time = tracker.latest(sessionId)
     if (time !== null) {
       times[sessionId] = time
@@ -860,7 +911,7 @@ async function serveSessionActivity(body, context) {
     tracker.request(sessionId)
     if (tracker.isPending(sessionId)) pending = true
   }
-  return json({ ok: true, value: { times, pending } })
+  return json({ ok: true, value: { times, viewTimes, pending } })
 }
 
 /**
@@ -1071,7 +1122,8 @@ export function apply(ctx) {
      * List one directory level. A relative request that is not a home
      * shorthand (a group directory saved as `./docs` or `.`) is taken
      * against its Workspace root: the lister, like the picker behind it,
-     * only accepts absolute paths.
+     * only accepts absolute paths. An omitted path also starts at that root,
+     * so Browse on an empty group directory opens its own Workspace.
      */
     listDirectoryLevel: async (path, workspaceId) => {
       const picker = ctx.get('directoryPicker')
@@ -1082,8 +1134,9 @@ export function apply(ctx) {
         capability = undefined
       }
       let requested = typeof path === 'string' && path.trim() !== '' ? path.trim() : undefined
-      if (requested !== undefined && !isAbsolute(requested) && !requested.startsWith('~')) {
-        const root = hostContext.workspacePath(workspaceId)
+      const root = hostContext.workspacePath(workspaceId)
+      if (requested === undefined) requested = root
+      else if (!isAbsolute(requested) && !requested.startsWith('~')) {
         if (root !== undefined) requested = resolve(root, requested)
       }
       if (capability?.kind === 'browse') {

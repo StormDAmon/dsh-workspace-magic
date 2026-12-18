@@ -573,11 +573,11 @@ window.__ModuleLoader__.load({
    so an overlong path keeps its tail (the item being looked at) visible. */
 .wsm-pathText{display:block;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;direction:rtl;text-align:right}
 .wsm-pathText>bdi{direction:ltr;unicode-bidi:isolate}
-/* Path inputs keep the native caret behavior: LTR order, right alignment, and
-   the end of the value in view whenever the field is not being edited. */
-.wsm-pathField{direction:ltr;text-align:right}
-/* An empty field shows its placeholder left aligned like every other text
-   field; the right alignment only matters once a path value is displayed. */
+/* Path inputs keep the native caret behavior and LTR reading order. Short
+   values start at the left like ordinary text; only an overflowing value is
+   right aligned so its tail stays visible when the field is not being edited. */
+.wsm-pathField{direction:ltr;text-align:left}
+.wsm-pathField[data-overflow='true']:not(:focus){text-align:right}
 .wsm-pathField:placeholder-shown{text-align:left}
 .wsm-selectedPath{display:flex;align-items:center;gap:4px;min-width:0}
 .wsm-selectedPath>.wsm-selectedLabel{flex:none;white-space:nowrap}
@@ -2717,24 +2717,43 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
     }
 
     /**
-     * A single-line path input. LTR preserves the path's order and right
-     * alignment shows its tail; when the input is not focused, pin the native
-     * scroll position to the end so an overlong value never shows its head.
+     * A single-line path input. LTR preserves the path's order. Values that
+     * fit use ordinary left alignment; only overflow is right aligned and,
+     * when the input is not focused, scrolled to show the path's tail.
      */
     function PathInput({ className, value, onBlur, ...props }) {
       const ref = useRef(null)
+      const blurTimerRef = useRef(undefined)
+      const fitPath = useCallback(() => {
+        const node = ref.current
+        if (node === null || node.isConnected === false || node.clientWidth === 0
+          || document.activeElement === node) return
+        const overflow = node.scrollWidth > node.clientWidth
+        const alignment = String(overflow)
+        if (node.dataset.overflow !== alignment) node.dataset.overflow = alignment
+        node.scrollLeft = overflow ? node.scrollWidth : 0
+      }, [])
       useLayoutEffect(() => {
         const node = ref.current
-        if (node !== null && document.activeElement !== node) node.scrollLeft = node.scrollWidth
-      }, [value])
-      const pinEnd = () => {
-        const node = ref.current
-        if (node !== null) node.scrollLeft = node.scrollWidth
-      }
-      const pinEndAfterBlur = () => {
+        const observer = node !== null && typeof ResizeObserver !== 'undefined'
+          ? new ResizeObserver(fitPath)
+          : undefined
+        observer?.observe(node)
+        return () => {
+          observer?.disconnect()
+          clearTimeout(blurTimerRef.current)
+          blurTimerRef.current = undefined
+        }
+      }, [fitPath])
+      useLayoutEffect(() => { fitPath() }, [value, fitPath])
+      const fitAfterBlur = () => {
         // The browser resets the scroll position after the blur event itself,
-        // so pin it once the field has really lost focus.
-        setTimeout(pinEnd, 0)
+        // so fit it once the field has really lost focus.
+        clearTimeout(blurTimerRef.current)
+        blurTimerRef.current = setTimeout(() => {
+          blurTimerRef.current = undefined
+          fitPath()
+        }, 0)
       }
       return h('input', {
         ...props,
@@ -2744,7 +2763,7 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
         value,
         onBlur: (event) => {
           onBlur?.(event)
-          pinEndAfterBlur()
+          fitAfterBlur()
         },
       })
     }
@@ -3913,6 +3932,20 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
       return unit === 'now' ? t('time.now') : t(`time.${unit}`, { n })
     }
 
+    /** Merge timestamps without moving a row backwards. */
+    function mergeSessionEventTimes(previous, times) {
+      if (times === null || typeof times !== 'object') return previous
+      let changed = false
+      const next = { ...previous }
+      for (const [sessionId, time] of Object.entries(times)) {
+        if (!Number.isFinite(time)) continue
+        if (Number.isFinite(next[sessionId]) && next[sessionId] >= time) continue
+        next[sessionId] = time
+        changed = true
+      }
+      return changed ? next : previous
+    }
+
     function TopicTime({ at, now, t }) {
       const label = relativeLabel(at, now, t)
       if (label === undefined) return null
@@ -4801,9 +4834,17 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
         groups.store.subscribe,
         groups.store.getSnapshot,
       )
-      const [now, setNow] = useState(() => Date.now())
+      // Displayed relative times can refresh on inspection without advancing
+      // the activity clock that controls ordering and automatic folding.
+      const [displayNow, setDisplayNow] = useState(() => Date.now())
+      const [activityNow, setActivityNow] = useState(() => Date.now())
       /** sessionId → newest committed Session-event time, polled from the Host. */
       const [sessionEventTimes, setSessionEventTimes] = useState({})
+      /** sessionId → first local view of an unread delivery; display only. */
+      const [sessionViewTimes, setSessionViewTimes] = useState({})
+      const sessionActivityCancelledRef = useRef(false)
+      const sessionActivityInflightRef = useRef(new Map())
+      const sessionDeliveryViewedRef = useRef(new Set())
       /** Timestamp until which a Workspace click keeps the Session order fixed. */
       const [sortHoldUntil, setSortHoldUntil] = useState(0)
       const [collapsed, setCollapsed] = useState(() => new Set())
@@ -5024,17 +5065,8 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
             if (cancelled || value === null || typeof value !== 'object') return
             const times = value.times
             if (times === null || typeof times !== 'object') return
-            setSessionEventTimes((previous) => {
-              let changed = false
-              const next = { ...previous }
-              for (const [sessionId, time] of Object.entries(times)) {
-                if (!Number.isFinite(time)) continue
-                if (Number.isFinite(next[sessionId]) && next[sessionId] >= time) continue
-                next[sessionId] = time
-                changed = true
-              }
-              return changed ? next : previous
-            })
+            setSessionEventTimes(previous => mergeSessionEventTimes(previous, times))
+            setSessionViewTimes(previous => mergeSessionEventTimes(previous, value.viewTimes))
           } catch {
             // No Host activity endpoint (older Host) or a transient request
             // failure: recency keeps using the native Session summary time.
@@ -5047,8 +5079,42 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
           window.clearInterval(timer)
         }
       }, [liveSessionIdsKey])
+      useEffect(() => () => {
+        sessionActivityCancelledRef.current = true
+      }, [])
+      /** Persist the first view of one unread AI delivery, then re-read it. */
+      const refreshSessionOnInspect = useCallback(async (sessionId) => {
+        if (sessionId === undefined || byId[sessionId]?.blank === true) return
+        // Set this synchronously, before the request: native reading
+        // acknowledgement clears `unread` and remounts rows before the answer.
+        if (sessionDeliveryViewedRef.current.has(sessionId)) return
+        sessionDeliveryViewedRef.current.add(sessionId)
+        const viewedAt = Date.now()
+        setSessionViewTimes(previous => mergeSessionEventTimes(previous, { [sessionId]: viewedAt }))
+        setDisplayNow(viewedAt)
+        const inflight = sessionActivityInflightRef.current
+        if (inflight.has(sessionId)) return inflight.get(sessionId)
+        const request = call('sessionActivity', { sessionIds: [sessionId], refresh: true })
+          .then((value) => {
+            if (sessionActivityCancelledRef.current || value === null || typeof value !== 'object') return
+            setSessionEventTimes(previous => mergeSessionEventTimes(previous, value.times))
+            setSessionViewTimes(previous => mergeSessionEventTimes(previous, value.viewTimes))
+          })
+          .catch((error) => {
+            console.error('[wsm] 会话交付查看时间刷新失败：', error)
+          })
+          .finally(() => {
+            if (inflight.get(sessionId) === request) inflight.delete(sessionId)
+          })
+        inflight.set(sessionId, request)
+        return request
+      }, [byId])
       useEffect(() => {
-        const timer = setInterval(() => { setNow(Date.now()) }, AUTO_FOLD_SCAN_MS)
+        const timer = setInterval(() => {
+          const current = Date.now()
+          setDisplayNow(current)
+          setActivityNow(current)
+        }, AUTO_FOLD_SCAN_MS)
         return () => { clearInterval(timer) }
       }, [])
       useEffect(() => {
@@ -5062,7 +5128,8 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
         const timer = window.setTimeout(() => {
           heldTopicOrders.current.clear()
           setSortHoldUntil(0)
-          setNow(Date.now())
+          setDisplayNow(Date.now())
+          setActivityNow(Date.now())
         }, remaining)
         return () => { window.clearTimeout(timer) }
       }, [sortHoldUntil])
@@ -5239,16 +5306,18 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
         byId[sessionId]?.updatedAt,
         sessionEventTimes[sessionId],
       )
-      const isActiveSession = (sessionId) => {
+      const isActiveSession = (sessionId, includeSelection = true) => {
         // The selected Session is active whatever its state is, so it stays
-        // visible and leads its list in "Activity first" order.
-        if (sessionId === currentId) return true
+        // visible and outside every inactive fold. Selection alone is not an
+        // ordering reason, though — ordering reads the intrinsic activity set,
+        // which is derived without this selection shortcut.
+        if (includeSelection && sessionId === currentId) return true
         // A Session whose content was updated within the activity window is
         // active regardless of its archived / running / attention state; it
         // only becomes foldable after ACTIVITY_WINDOW_MS without an update.
         // AI replies and other Session events advance `effectiveUpdatedAt`
         // just like user prompts, so the newest update always wins.
-        if (recentlyUpdated(effectiveUpdatedAt(sessionId), now)) return true
+        if (recentlyUpdated(effectiveUpdatedAt(sessionId), activityNow)) return true
         if (archivedSet.has(sessionId)) return false
         const status = statusOf(sessionId)
         const running = status?.running ?? byId[sessionId]?.running
@@ -5259,16 +5328,21 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
       }
       // Sessions that are working or awaiting the user's view: in "Activity
       // first" order they lead every list, whatever their stored position is.
-      const activeSessionIds = useMemo(() => {
+      const intrinsicActiveSessionIds = useMemo(() => {
         const ids = new Set()
         for (const sessionId of new Set([
           ...Object.keys(byId),
           ...(typeof statusMap?.keys === 'function' ? statusMap.keys() : []),
         ])) {
-          if (isActiveSession(sessionId)) ids.add(sessionId)
+          if (isActiveSession(sessionId, false)) ids.add(sessionId)
         }
         return ids
-      }, [statusMap, byId, list, archivedSet, currentId, now, sessionEventTimes])
+      }, [statusMap, byId, list, archivedSet, activityNow, sessionEventTimes])
+      const activeSessionIds = useMemo(() => {
+        const ids = new Set(intrinsicActiveSessionIds)
+        if (currentId !== undefined) ids.add(currentId)
+        return ids
+      }, [intrinsicActiveSessionIds, currentId])
       // The indicator has its own narrow projection. Activity still controls
       // ordering and folding above, but it never leaks into these lights.
       const sessionIndicators = useMemo(() => {
@@ -5300,7 +5374,10 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
        * Apply the selected ordering to one group's Session list. "Activity
        * first" moves working or waiting-for-view Sessions to the top and
        * keeps every other row in its existing order; "updated" is pure
-       * recency, and "manual" keeps the list's stored order.
+       * recency, and "manual" keeps the list's stored order. The selected
+       * Session is not its own ordering reason: it leads only when it is
+       * active apart from being selected, so opening a row never yanks it
+       * to the top (it is already guaranteed visible and unfolded).
        */
       const orderTopicSessionsNow = (sessionIds) => {
         const drafts = []
@@ -5308,7 +5385,7 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
         const rest = []
         for (const sessionId of sessionIds) {
           if (byId[sessionId]?.blank === true) drafts.push(sessionId)
-          else if (activeSessionIds.has(sessionId)) active.push(sessionId)
+          else if (intrinsicActiveSessionIds.has(sessionId)) active.push(sessionId)
           else rest.push(sessionId)
         }
         if (orderMode === 'manual') return [...drafts, ...sessionIds.filter(id => !drafts.includes(id))]
@@ -5328,7 +5405,7 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
        */
       const orderTopicSessions = (sessionIds, key) => {
         const current = orderTopicSessionsNow(sessionIds)
-        if (now >= sortHoldUntil) return current
+        if (activityNow >= sortHoldUntil) return current
         const held = heldTopicOrders.current.get(key)
         if (held === undefined) {
           heldTopicOrders.current.set(key, current)
@@ -5486,7 +5563,10 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
           id: sessionId,
           title: summary.blank === true ? t('topic.draft') : (summary.title || summary.displayTitle),
           blank: summary.blank === true,
-          updatedAt: effectiveUpdatedAt(sessionId) ?? summary.updatedAt,
+          updatedAt: latestSessionUpdate(
+            effectiveUpdatedAt(sessionId) ?? summary.updatedAt,
+            sessionViewTimes[sessionId],
+          ),
           unread: status?.completionUnread === true,
           failed: status?.completionFailed === true,
           critical: summary.formatStatus === 'migration-required',
@@ -5507,12 +5587,16 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
               if (typeof notify === 'function') notify(t('topic.archivedHint'))
               return
             }
+            // The first view of an unread AI delivery performs one real Host
+            // read. Native acknowledgement clears `unread`, so ordinary opens,
+            // hover and keyboard focus never trigger another forced read.
+            if (row.unread) void refreshSessionOnInspect(id)
             actions.openSession(id)
           },
           getTriggerProps,
           toggleMenu: menuFacts.toggleMenu,
           useOpener: menuFacts.useOpener,
-          now,
+          now: displayNow,
           t,
         })
       }

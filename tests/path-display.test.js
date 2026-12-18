@@ -6,8 +6,8 @@ import vm from 'node:vm'
 // Displayed paths keep their right end visible when the box is narrower than
 // the value: the wrapper is RTL only to move the ellipsis to the left, while
 // the path itself stays in normal LTR reading order inside a bdi isolate.
-// Path inputs stay LTR, right aligned, and pin their scroll position to the
-// end whenever they are not being edited.
+// Path inputs stay LTR, left aligned while they fit, and right aligned with
+// their tail pinned only when the value overflows.
 const client = readFileSync(new URL('../src/client.js', import.meta.url), 'utf8')
 
 /** Read one single-line CSS rule without emulating a browser DOM. */
@@ -51,17 +51,75 @@ test('PathText renders every path inside an LTR bdi and falls back to a full-pat
   assert.equal(button.props.title, 'Edit path')
 })
 
-test('path inputs stay LTR and right aligned, and pin the tail after editing', () => {
+const pathInputDefinition = client.match(/^    function PathInput\([\s\S]*?^    \}$/m)
+assert.ok(pathInputDefinition, 'PathInput remains in the browser bundle')
+
+/** Run PathInput with minimal hooks around a measurable input element. */
+function renderPathInput(node, focused = false) {
+  const effects = []
+  const cleanups = []
+  const timers = []
+  const resizeCallbacks = []
+  const cancelledTimers = []
+  const PathInput = vm.runInNewContext(`${pathInputDefinition[0]}; PathInput`, {
+    h,
+    useRef: () => ({ current: node }),
+    useCallback: callback => callback,
+    useLayoutEffect: callback => { effects.push(callback) },
+    document: { activeElement: focused ? node : null },
+    ResizeObserver: class {
+      constructor(callback) { resizeCallbacks.push(callback) }
+      observe() {}
+      disconnect() {}
+    },
+    setTimeout: callback => { timers.push(callback); return callback },
+    clearTimeout: callback => { cancelledTimers.push(callback) },
+  })
+  const vnode = PathInput({ value: node.value })
+  for (const effect of effects) {
+    const cleanup = effect()
+    if (typeof cleanup === 'function') cleanups.push(cleanup)
+  }
+  return { vnode, resizeCallbacks, timers, cancelledTimers, dispose: () => { for (const cleanup of cleanups) cleanup() } }
+}
+
+test('path inputs align by actual overflow and preserve editing behavior', () => {
   const rule = cssRule('.wsm-pathField')
   assert.equal(rule.direction, 'ltr')
-  assert.equal(rule['text-align'], 'right')
+  assert.equal(rule['text-align'], 'left')
+  assert.equal(cssRule(".wsm-pathField[data-overflow='true']:not(:focus)")['text-align'], 'right')
   const placeholderRule = cssRule('.wsm-pathField:placeholder-shown')
   assert.equal(placeholderRule['text-align'], 'left',
     'the placeholder sits left aligned while the field is empty')
-  assert.match(client, /if \(node !== null && document\.activeElement !== node\) node\.scrollLeft = node\.scrollWidth/,
-    'an unfocused path input shows the tail when its value changes')
-  assert.match(client, /const pinEndAfterBlur = \(\) => \{[\s\S]*?setTimeout\(pinEnd, 0\)/,
-    'the tail is pinned after the browser settles the blur event')
+
+  const shortNode = { value: './docs', scrollWidth: 80, clientWidth: 200, scrollLeft: 40, dataset: {} }
+  renderPathInput(shortNode)
+  assert.equal(shortNode.dataset.overflow, 'false')
+  assert.equal(shortNode.scrollLeft, 0, 'a fitting value starts at its left edge')
+
+  const longNode = { value: '/Users/demo/a/very/long/path', scrollWidth: 400, clientWidth: 200, scrollLeft: 0, dataset: {} }
+  const longInput = renderPathInput(longNode)
+  assert.equal(longNode.dataset.overflow, 'true')
+  assert.equal(longNode.scrollLeft, 400, 'an overflowing unfocused value keeps its tail visible')
+  assert.equal(longInput.resizeCallbacks.length, 1, 'resizing the input rechecks its alignment')
+  longNode.clientWidth = 500
+  longNode.scrollWidth = 400
+  longInput.resizeCallbacks[0]()
+  assert.equal(longNode.dataset.overflow, 'false')
+  assert.equal(longNode.scrollLeft, 0, 'widening the input restores left alignment')
+
+  const editingNode = { value: '/Users/demo/a/very/long/path', scrollWidth: 400, clientWidth: 200, scrollLeft: 37, dataset: { overflow: 'true' } }
+  const editingInput = renderPathInput(editingNode, true)
+  assert.equal(editingNode.dataset.overflow, 'true')
+  assert.equal(editingNode.scrollLeft, 37, 'fitting does not move the native caret while editing')
+  editingInput.vnode.props.onBlur({})
+  assert.equal(editingInput.timers.length, 1)
+  editingInput.timers[0]()
+  assert.equal(editingNode.scrollLeft, 37, 'a quick refocus wins over the delayed blur fitting')
+  editingInput.vnode.props.onBlur({})
+  editingInput.dispose()
+  assert.equal(editingInput.cancelledTimers.at(-1), editingInput.timers[1],
+    'unmount cleans up the observer and pending blur work')
 })
 
 test('every path-bearing surface uses the shared path components', () => {

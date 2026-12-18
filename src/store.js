@@ -6,10 +6,10 @@
  * each group. The machine document is one JSON file under the DSH home; a
  * project-backed Workspace is split into one pretty-printed file per group
  * and execution so concurrent edits on different records merge in Git.
- * Session membership, order, and prompt snapshots are private machine data:
- * they always stay in the local document, including for project-backed
- * Workspaces. Every write is atomic (temp file + rename) so a crash cannot
- * leave a half-written file behind.
+ * Session membership, order, prompt snapshots, and group expanded state are
+ * private machine data: they always stay in the local document, including for
+ * project-backed Workspaces. Every write is atomic (temp file + rename) so a
+ * crash cannot leave a half-written file behind.
  *
  * @module dsh-workspace-magic/store
  */
@@ -546,7 +546,7 @@ export class ProjectStore {
     return this.#legacySessions
   }
 
-  /** Whether adoption must rewrite a legacy single file or Session records. */
+  /** Whether inspection must remove a legacy layout or machine-local fields. */
   get needsMigration() {
     return this.#needsMigration
   }
@@ -662,6 +662,9 @@ export class ProjectStore {
       files.groups.set(name, text)
       const record = parseRecord(text, path)
       if (typeof record.id !== 'string' || record.id === '') throw new Error(`project group record ${path} has no id`)
+      // This used to be a shared field. Re-save once so inspection also heals
+      // old checkouts instead of leaving the local-only preference in Git.
+      if (Object.hasOwn(record, 'expanded')) this.#needsMigration = true
       if (Number.isSafeInteger(record.order)) groupOrders.set(record.id, record.order)
       rawGroups.push({ ...record, workspaceId: 'project', sessionIds: [] })
     }
@@ -767,7 +770,6 @@ export class ProjectStore {
         prompt: group.prompt,
         directory: group.directory,
         createdAt: group.createdAt,
-        expanded: group.expanded !== false,
         order: groupOrders.get(group.id),
       }))
     }
@@ -858,20 +860,20 @@ export class ProjectStore {
   }
 }
 
-/** Shared project records only; Session fields are stripped before writing. */
+/** Shared project records only; machine-local fields are stripped before writing. */
 function projectSlice(document, workspaceId) {
   return {
     ...emptyDocument(),
     groups: document.groups.filter(group => group.workspaceId === workspaceId)
-      .map(group => ({ ...group, sessionIds: [] })),
+      .map(({ expanded: _expanded, ...group }) => ({ ...group, sessionIds: [] })),
     executions: (document.executions ?? []).filter(execution => execution.workspaceId === workspaceId),
   }
 }
 
 /**
- * Overlay private Session state on shared project groups. Existing machine
- * membership and prompts win; records found only in an old project are
- * imported. Orphan prompts survive even when their group no longer exists.
+ * Overlay private Session state and expanded preferences on shared project
+ * groups. Existing machine values win; records found only in an old project
+ * are imported. Orphan prompts survive even when their group no longer exists.
  */
 function withLocalSessions(project, local, legacy = { groups: [], sessionPrompts: {} }) {
   const projectIds = new Set(project.groups.map(group => group.id))
@@ -880,9 +882,14 @@ function withLocalSessions(project, local, legacy = { groups: [], sessionPrompts
     .flatMap(group => group.sessionIds))
   const sessionPrompts = { ...legacy.sessionPrompts, ...local.sessionPrompts }
   const groups = project.groups.map((group) => {
-    const localIds = local.groups.find(entry => entry.id === group.id)?.sessionIds ?? []
+    const localGroup = local.groups.find(entry => entry.id === group.id)
+    const localIds = localGroup?.sessionIds ?? []
     const legacyIds = legacy.groups.filter(entry => entry.id === group.id).flatMap(entry => entry.sessionIds)
-    return { ...group, sessionIds: [...new Set([...localIds, ...legacyIds.filter(id => !localMembership.has(id))])] }
+    return {
+      ...group,
+      expanded: localGroup?.expanded !== false,
+      sessionIds: [...new Set([...localIds, ...legacyIds.filter(id => !localMembership.has(id))])],
+    }
   })
   return { ...project, groups, sessionPrompts }
 }
@@ -940,9 +947,9 @@ function mergeDocuments(previous, base, ...parts) {
 /**
  * One logical document backed by the local store and zero or more project
  * stores. Shared groups and executions move between the two; Session
- * membership, order, and prompt snapshots always remain in the local store.
- * Every operation shares one queue, so a migration cannot interleave with a
- * mutation.
+ * membership, order, prompt snapshots, and group expanded state always remain
+ * in the local store. Every operation shares one queue, so a migration cannot
+ * interleave with a mutation.
  */
 export class WorkspaceStore {
   #local
@@ -1027,7 +1034,7 @@ export class WorkspaceStore {
     return this.#enqueue(async () => {
       await this.#ready()
       const next = mutate(this.#document)
-      // Project files receive only shared records. Session mutations skip
+      // Project files receive only shared records. Local-only mutations skip
       // them entirely and are committed to the machine document below.
       for (const [workspaceId, project] of this.#projects) {
         const after = projectSlice(next, workspaceId)
@@ -1122,6 +1129,7 @@ export class WorkspaceStore {
       sessionPrompts: { ...local.sessionPrompts, ...project.document.sessionPrompts },
     }))
     this.#localDocument = await this.#local.read()
+    // Recover the local view preference before rewriting the old project copy.
     if (project.store.needsMigration) await project.store.replace(project.document)
     await project.store.removeLegacySessions()
   }
@@ -1141,7 +1149,8 @@ export class WorkspaceStore {
         if (typeof workspacePath !== 'string' || workspacePath === '') {
           throw new Error('workspace path is required to persist into the project')
         }
-        // Only shared records move. The local Session document is untouched.
+        // Only shared records move. The local Session and view-state document
+        // is untouched.
         const slice = this.#sliceOf(this.#document, workspaceId)
         const store = new ProjectStore(workspacePath)
         await store.replace(slice)

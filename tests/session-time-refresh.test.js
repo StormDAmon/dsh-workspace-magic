@@ -64,11 +64,16 @@ test('only an unread AI delivery wires its first open to a persisted view-time r
     'the refresh explicitly bypasses the cached activity timestamp')
   assert.match(client, /const viewedAt = Date\.now\(\)/,
     'the first delivery view records the actual view time')
-  assert.match(client, /mergeSessionEventTimes\(previous, \{ \[sessionId\]: viewedAt \}\)/,
-    'that timestamp updates the row immediately, even before the Host answer')
+  assert.match(client, /setSessionViewTimes\(previous => mergeSessionEventTimes\(previous, \{ \[sessionId\]: viewedAt \}\)\)/,
+    'that timestamp updates only the display-time state immediately')
+  assert.doesNotMatch(client, /setSessionEventTimes\(previous => mergeSessionEventTimes\(previous, \{ \[sessionId\]: viewedAt \}\)\)/,
+    'a view timestamp can never enter the activity clock')
   assert.match(client, /sessionDeliveryViewedRef\.current\.add\(sessionId\)/,
     'the synchronous guard survives the native unread acknowledgement rerender')
   assert.match(client, /now: displayNow/, 'Session rows receive that display clock')
+  assert.match(client, /sessionViewTimes\[sessionId\]/, 'the row reads its separate view time')
+  assert.match(client, /mergeSessionEventTimes\(previous, value\.viewTimes\)/,
+    'the Host display timestamp is restored independently after a page reload')
   const { vnode } = renderRow()
   const time = vnode.children[0].find(child => child?.type === 'TopicTime')
   assert.equal(time.props.at, 1_000, 'the row timestamp comes from the recorded delivery-view state')
@@ -80,6 +85,9 @@ test('the delivery refresh cannot advance activity sorting or automatic folding'
   assert.ok(displayClock >= 0 && activityClock > displayClock, 'the two clocks are separate')
   assert.match(client, /recentlyUpdated\(effectiveUpdatedAt\(sessionId\), activityNow\)/,
     'activity and fold protection use only the activity clock')
+  const activity = client.match(/const isActiveSession = \(sessionId, includeSelection = true\) => \{[\s\S]*?\n      \}/)
+  assert.ok(activity, 'the real activity predicate remains available')
+  assert.doesNotMatch(activity[0], /sessionViewTimes/, 'view time never makes a Session active')
   assert.match(client, /if \(activityNow >= sortHoldUntil\) return current/,
     'the workspace ordering hold uses only the activity clock')
   const inspect = client.match(/const refreshSessionOnInspect = useCallback\(async \(sessionId\) => \{([\s\S]*?)\n      \}, \[byId\]\)/)

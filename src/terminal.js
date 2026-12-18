@@ -59,8 +59,13 @@ export class TerminalError extends Error {
   }
 }
 
-/** Ram below the controller's default cleanup grace so exits are still prompt. */
-const TERMINATE_GRACE_MS = 3_000
+/**
+ * Grace passed to the provider for user-initiated closes. A person clicking
+ * "close" means "kill it now": the provider's TERM-to-KILL and exit waits are
+ * capped at this value so a close never sits in multi-second grace windows.
+ * Host-dispose and automatic reclamation keep their own provider defaults.
+ */
+const TERMINATE_GRACE_MS = 100
 
 /** Truncate one optional string field to its length cap. */
 function optionalString(value, maxLength) {
@@ -376,6 +381,12 @@ export function createTerminalManager(subprocess, logger) {
   /**
    * Close one terminal and terminate its whole process session. Unknown ids
    * are already closed, so a repeated close is idempotent.
+   *
+   * A user close is a hard close: the terminal leaves the manager and its
+   * output stream ends immediately so the UI can drop the tab without waiting,
+   * while the provider kills the process session in the background. The kill
+   * is not awaited here; failures are only logged because the process is
+   * already on its way out and there is no tab left to report to.
    * @param {{id: string}} payload
    * @returns {Promise<{closed: boolean}>}
    */
@@ -383,12 +394,11 @@ export function createTerminalManager(subprocess, logger) {
     const term = typeof payload?.id === 'string' ? terminals.get(payload.id) : undefined
     if (term === undefined) return { closed: false }
     terminals.delete(term.id)
-    try {
-      await term.handle.terminate()
-    } catch (error) {
-      logger?.warn?.('workspace-magic: terminating a terminal failed', error)
-    }
+    settle(term, 'closed')
     endOutput(term)
+    void Promise.resolve()
+      .then(() => term.handle.terminate())
+      .catch((error) => { logger?.warn?.('workspace-magic: terminating a terminal failed', error) })
     return { closed: true }
   }
 

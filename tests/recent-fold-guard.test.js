@@ -42,7 +42,7 @@ test('a missing update timestamp does not block folding', () => {
 })
 
 test('archiving does not bypass recent-update protection', () => {
-  const recent = client.indexOf('if (recentlyUpdated(effectiveUpdatedAt(sessionId), now)) return true')
+  const recent = client.indexOf('if (recentlyUpdated(effectiveUpdatedAt(sessionId), activityNow)) return true')
   const archived = client.indexOf('if (archivedSet.has(sessionId)) return false', recent - 400)
   assert.ok(recent >= 0 && archived > recent,
     'recency is checked before the archived early return')
@@ -50,7 +50,7 @@ test('archiving does not bypass recent-update protection', () => {
 
 test('the inactive-row fold still keeps recently updated Sessions', () => {
   assert.match(client,
-    /if \(recentlyUpdated\(effectiveUpdatedAt\(sessionId\), now\)\) return true/,
+    /if \(recentlyUpdated\(effectiveUpdatedAt\(sessionId\), activityNow\)\) return true/,
     'inactive row folding uses the shared recent-update guard on the effective time')
   assert.match(client,
     /const effectiveUpdatedAt = \(sessionId\) => latestSessionUpdate\(\s*byId\[sessionId\]\?\.updatedAt,\s*sessionEventTimes\[sessionId\],\s*\)/,
@@ -89,7 +89,7 @@ test('the browser polls the Host event activity and applies it to the row clock'
     'the view asks the Host route for the latest committed event times')
   assert.match(client, /const \[sessionEventTimes, setSessionEventTimes\] = useState\(\{\}\)/,
     'the view keeps the Host event times in state')
-  assert.match(client, /updatedAt: effectiveUpdatedAt\(sessionId\) \?\? summary\.updatedAt/,
+  assert.match(client, /updatedAt: latestSessionUpdate\(\s*effectiveUpdatedAt\(sessionId\) \?\? summary\.updatedAt,\s*sessionViewTimes\[sessionId\],\s*\)/,
     'session rows render the effective update time')
   assert.match(client, /const a = effectiveUpdatedAt\(left\) \?\? 0/,
     'the "updated" ordering uses the effective update time')

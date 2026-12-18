@@ -170,6 +170,27 @@ test('Sessions never become project records or Git merge inputs', async (t) => {
   }
 })
 
+test('group expanded state never becomes a project record', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'wsm-expanded-local-'))
+  const workspace = await seed(root, 'workspace')
+  const store = new ProjectStore(workspace)
+  const document = await store.read()
+  const before = tree(projectStoreDirectory(workspace))
+  await store.replace({
+    ...document,
+    groups: document.groups.map(entry => ({ ...entry, expanded: false })),
+  })
+  assert.deepEqual(tree(projectStoreDirectory(workspace)), before)
+  assert.equal(Object.hasOwn(readRecord(workspace, 'groups', 'g1'), 'expanded'), false)
+
+  // A record written by the previous version loses the field on its next save.
+  const path = projectRecordPath(workspace, 'groups', 'g1')
+  writeFileSync(path, readFileSync(path, 'utf8').replace('  "order":', '  "expanded": true,\n\n  "order":'))
+  const legacy = new ProjectStore(workspace)
+  await legacy.replace(await legacy.read())
+  assert.equal(Object.hasOwn(readRecord(workspace, 'groups', 'g1'), 'expanded'), false)
+})
+
 test('a new group on each branch adds separate files that merge without conflicts', async (t) => {
   if (!hasGitMergeFile()) return t.skip('git is not available')
   const root = mkdtempSync(join(tmpdir(), 'wsm-git-groups-'))

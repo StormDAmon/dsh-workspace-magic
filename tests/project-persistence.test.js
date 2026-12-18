@@ -136,6 +136,52 @@ test('shared edits land in the project while Session edits stay on this machine'
   assert.equal(localBefore.groups[0].id, 'a-root')
 })
 
+test('group expanded state stays local and never rewrites the project', async () => {
+  const f = fixture()
+  f.writeLocal(twoWorkspaces)
+  const store = new WorkspaceStore(f.localPath)
+  await store.setPersistence('ws-a', f.projectA, true)
+  const before = treeOf(join(f.projectA, '.dsh', 'dsh-workspace-magic'))
+
+  await store.write(document => ({
+    ...document,
+    groups: document.groups.map(entry => (entry.id === 'a-root' ? { ...entry, expanded: false } : entry)),
+  }))
+
+  assert.deepEqual(treeOf(join(f.projectA, '.dsh', 'dsh-workspace-magic')), before)
+  assert.equal(f.readJson(f.localPath).groups.find(entry => entry.id === 'a-root').expanded, false)
+  const projectFile = join(f.projectA, '.dsh', 'dsh-workspace-magic', 'groups', 'a-root.json')
+  assert.equal(Object.hasOwn(f.readJson(projectFile), 'expanded'), false)
+  assert.equal((await store.read()).groups.find(entry => entry.id === 'a-root').expanded, false)
+
+  await store.setPersistence('ws-a', f.projectA, false)
+  assert.equal(f.readJson(f.localPath).groups.find(entry => entry.id === 'a-root').expanded, false)
+  await store.setPersistence('ws-a', f.projectA, true)
+  assert.equal((await store.read()).groups.find(entry => entry.id === 'a-root').expanded, false)
+})
+
+test('local expanded state wins over an old project value on adoption and reload', async () => {
+  const f = fixture()
+  f.writeLocal({
+    ...twoWorkspaces,
+    groups: twoWorkspaces.groups.map(entry => (entry.id === 'a-root' ? { ...entry, expanded: false } : entry)),
+  })
+  await new ProjectStore(f.projectA).replace({
+    version: 4,
+    groups: [{ ...group('a-root', 'ws-old'), expanded: true }],
+    sessionPrompts: {},
+    executions: [],
+  })
+  const store = new WorkspaceStore(f.localPath)
+  await store.inspectWorkspace('ws-a', f.projectA)
+  assert.equal((await store.read()).groups.find(entry => entry.id === 'a-root').expanded, false)
+  const projectFile = join(f.projectA, '.dsh', 'dsh-workspace-magic', 'groups', 'a-root.json')
+  assert.equal(Object.hasOwn(f.readJson(projectFile), 'expanded'), false,
+    'inspection heals the old field without waiting for another edit')
+  await store.inspectWorkspace('ws-a', f.projectA)
+  assert.equal((await store.read()).groups.find(entry => entry.id === 'a-root').expanded, false)
+})
+
 test('turning persistence off moves the records back and deletes the project copy', async () => {
   const f = fixture()
   f.writeLocal(twoWorkspaces)
