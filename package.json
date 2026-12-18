@@ -1,6 +1,6 @@
 {
   "name": "dsh-workspace-magic",
-  "version": "0.3.21",
+  "version": "0.3.24",
   "type": "module",
   "description": "Nested workspace session groups with per-level starter prompts for DeepSeek Harness; every level's prompt is kept when a session starts.",
   "keywords": [

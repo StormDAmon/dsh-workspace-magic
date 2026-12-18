@@ -26,8 +26,6 @@ pnpm-debug.log*
 
 # Plugin runtime data kept under $DSH_HOME
 workspace-magic/
-# A DSH home pointed at this checkout instead of ~/.dsh
-.dsh/
 
 # Local plugin packaging and atomic-write leftovers
 *.tgz

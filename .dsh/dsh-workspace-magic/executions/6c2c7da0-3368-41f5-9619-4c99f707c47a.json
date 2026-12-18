@@ -1,0 +1,15 @@
+{
+  "id": "6c2c7da0-3368-41f5-9619-4c99f707c47a",
+
+  "name": "发布npm",
+
+  "command": "./scripts/发布npm.sh",
+
+  "cwd": "/Users/damon/本地code/dsh-workspace-magic",
+
+  "mode": "terminal",
+
+  "createdAt": 1797348052426,
+
+  "order": 1024
+}

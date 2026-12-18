@@ -1,0 +1,15 @@
+{
+  "id": "bc2b0b4c-98cc-4f5e-b01a-a8e0f635a608",
+
+  "name": "本dsh安装",
+
+  "command": "./scripts/本dsh安装.sh",
+
+  "cwd": "/Users/damon/本地code/dsh-workspace-magic",
+
+  "mode": "background",
+
+  "createdAt": 1797407717726,
+
+  "order": 3072
+}

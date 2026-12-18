@@ -1,0 +1,15 @@
+{
+  "id": "77277ce2-ba2a-43c4-8f9a-1c797360dd7b",
+
+  "name": "升级小版本",
+
+  "command": "./scripts/升级小版本.sh",
+
+  "cwd": "/Users/damon/本地code/dsh-workspace-magic",
+
+  "mode": "background",
+
+  "createdAt": 1797406887805,
+
+  "order": 2048
+}

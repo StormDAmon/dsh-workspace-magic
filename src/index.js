@@ -20,6 +20,11 @@ import { readFileSync } from 'node:fs'
 import { mkdir, readdir, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import {
+  DismissedStore,
+  disposeObservation,
+  foldTurnBoundary,
+} from './interrupted.js'
 import { WorkspaceStore } from './store.js'
 import { createTerminalManager } from './terminal.js'
 
@@ -807,6 +812,141 @@ export function createSessionActivityTracker() {
   }
 }
 
+/**
+ * Track which Sessions were cut off by an abnormal Host termination.
+ *
+ * A Session's stored log that ends inside an open turn is repaired by whoever
+ * reads it next: the synthetic `turn/end` carries the reason `interrupted`,
+ * which only crash repair produces (see `./interrupted.js`). The newest turn
+ * boundary of a Session's log therefore answers the question, and a later turn
+ * supersedes it, so continuing an interrupted Session clears its mark without
+ * this plugin writing anything.
+ *
+ * The check needs the complete raw log, which the lightweight event listing
+ * does not carry. The optional `sessionQuery` service is asked through its
+ * observation lease when it offers one — that lease caches the prepared read
+ * by storage revision, so polling unchanged Sessions costs no log read — and
+ * through `readSession` otherwise. A deployment without that service answers
+ * nothing, which the browser shows as no mark rather than as a guess. Results
+ * are cached per Session and superseded by its own committed turn boundaries,
+ * so a new turn clears the mark at once.
+ * @param {object} [dismissed] - durable acknowledgements; read only here.
+ * @returns {object} the tracker.
+ */
+export function createInterruptedTracker(dismissed) {
+  /** sessionId → newest turn boundary once a read answered it. */
+  const boundaries = new Map()
+  /** Sessions whose state was already asked of the query service, including misses. */
+  const asked = new Set()
+  /** In-flight reads, one per Session. */
+  const reading = new Map()
+  let query
+
+  /** Remember one boundary unless a newer one is already known. */
+  const note = (sessionId, boundary) => {
+    if (typeof sessionId !== 'string' || sessionId === '') return
+    if (boundary === undefined) {
+      boundaries.delete(sessionId)
+      return
+    }
+    const previous = boundaries.get(sessionId)
+    // A log only grows, so a lower seq is a late answer from an older read.
+    if (previous !== undefined && previous.seq > boundary.seq) return
+    boundaries.set(sessionId, boundary)
+  }
+
+  /** Read one complete log and fold its newest turn boundary out of it. */
+  const read = async (sessionId) => {
+    const observe = typeof query?.observeSession === 'function' ? query.observeSession : undefined
+    if (observe !== undefined) {
+      const observation = await observe.call(query, sessionId, { projectionMode: 'none' })
+      try {
+        return foldTurnBoundary(observation?.events)
+      } finally {
+        disposeObservation(observation)
+      }
+    }
+    const readSession = typeof query?.readSession === 'function' ? query.readSession : undefined
+    if (readSession === undefined) return undefined
+    return foldTurnBoundary((await readSession.call(query, sessionId))?.events)
+  }
+
+  /**
+   * Start (or join) the one read for a Session whose state is unknown. Never
+   * throws and never blocks the caller; the answer arrives on a later query.
+   */
+  const request = (sessionId) => {
+    if (typeof sessionId !== 'string' || sessionId === '') return
+    if (boundaries.has(sessionId) || asked.has(sessionId) || reading.has(sessionId)) return
+    if (query === undefined) return
+    const promise = Promise.resolve()
+      .then(() => read(sessionId))
+      .then((boundary) => { note(sessionId, boundary) })
+      .catch(() => {})
+      .finally(() => {
+        reading.delete(sessionId)
+        asked.add(sessionId)
+      })
+    reading.set(sessionId, promise)
+  }
+
+  /** Whether one Session currently carries an unacknowledged mark. */
+  const marked = (sessionId) => {
+    const boundary = boundaries.get(sessionId)
+    if (boundary === undefined || !boundary.interrupted) return false
+    // An acknowledgement covers this boundary and every older one; a later
+    // cut-off of the same Session carries a higher seq and marks again.
+    return dismissed?.isDismissed(sessionId, boundary.seq) !== true
+  }
+
+  return {
+    /** Observe live turn boundaries: a new turn supersedes an older one. */
+    attach(ctx) {
+      if (typeof ctx?.on !== 'function') return
+      ctx.on('session/event', (session, event) => {
+        const type = event?.type
+        if (type !== 'turn/start' && type !== 'turn/end') return
+        const sessionId = session?.id
+        if (typeof sessionId !== 'string') return
+        const seq = event?.seq
+        if (typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq < 0) return
+        // A committed boundary is authoritative: a resume that stores its
+        // repair appends exactly this `turn/end`, and the next turn clears it.
+        note(sessionId, {
+          seq,
+          interrupted: type === 'turn/end' && event?.data?.reason?.kind === 'interrupted',
+        })
+      })
+      ctx.on('session/disposed', (session) => {
+        const sessionId = session?.id
+        if (typeof sessionId !== 'string') return
+        // The Session left the store; its log is asked again when it returns.
+        boundaries.delete(sessionId)
+        asked.delete(sessionId)
+      })
+    },
+    /** Wire the optional log provider; a newly available one answers misses again. */
+    setQuery(service) {
+      query = service
+      asked.clear()
+    },
+    /** Whether the optional query service is still the one this tracker uses. */
+    isCurrentQuery(service) { return query === service },
+    note,
+    request,
+    /** Marked Sessions among the given ids, as id → boundary seq. */
+    marks(sessionIds) {
+      const found = {}
+      for (const sessionId of sessionIds) {
+        if (!marked(sessionId)) continue
+        found[sessionId] = boundaries.get(sessionId).seq
+      }
+      return found
+    },
+    isPending(sessionId) { return reading.has(sessionId) },
+  }
+}
+
 /** Answer one JSON value. */
 function json(value, status = 200) {
   return new Response(JSON.stringify(value), {
@@ -841,6 +981,12 @@ async function serve(store, request, context) {
   }
   if (body.op === 'sessionActivity') {
     return serveSessionActivity(body, context)
+  }
+  // Acknowledging an abnormal termination writes its own machine-local
+  // document, never the group document: the acknowledgement is a per-Session
+  // fact and must not be fenced by a project store's readability.
+  if (body.op === 'dismissInterrupted') {
+    return serveDismissInterrupted(body, context)
   }
   const operation = OPERATIONS[body.op]
   if (operation === undefined) {
@@ -886,7 +1032,7 @@ async function serve(store, request, context) {
  */
 async function serveSessionActivity(body, context) {
   const tracker = context.sessionActivity?.()
-  if (tracker === undefined) return json({ ok: true, value: { times: {}, pending: false } })
+  if (tracker === undefined) return json({ ok: true, value: { times: {}, viewTimes: {}, pending: false } })
   const requested = Array.isArray(body.sessionIds) ? body.sessionIds : []
   const ids = [...new Set(requested.filter(id => typeof id === 'string' && id !== ''))].slice(0, 2000)
   const times = {}
@@ -911,7 +1057,66 @@ async function serveSessionActivity(body, context) {
     tracker.request(sessionId)
     if (tracker.isPending(sessionId)) pending = true
   }
-  return json({ ok: true, value: { times, viewTimes, pending } })
+  // The abnormal-termination marks ride on the same poll: both answers are
+  // per-Session facts about the Session log, and one request keeps them in
+  // step. The marks never touch the group document.
+  return json({
+    ok: true,
+    value: { times, viewTimes, pending, ...(await interruptedAnswer(ids, context)) },
+  })
+}
+
+/**
+ * The abnormal-termination part of one Session answer. Unknown Sessions start
+ * one lazy log read and are reported as pending, so a cold sidebar renders
+ * immediately and picks the marks up on the next poll.
+ * @param {readonly string[]} ids - requested Session identities.
+ * @param {object} context - Host context holding the tracker.
+ * @returns {Promise<{interrupted: Record<string, number>, interruptedPending: boolean}>} marks by Session id.
+ */
+async function interruptedAnswer(ids, context) {
+  const tracker = context.interruptedTracker?.()
+  if (tracker === undefined) return { interrupted: {}, interruptedPending: false }
+  // An acknowledgement the browser never loaded would re-mark a Session the
+  // user already cleared, so the marks wait for that document.
+  await context.interruptedReady?.()
+  let pending = false
+  for (const sessionId of ids) {
+    tracker.request(sessionId)
+    if (tracker.isPending(sessionId)) pending = true
+  }
+  return { interrupted: tracker.marks(ids), interruptedPending: pending }
+}
+
+/**
+ * Acknowledge one Session's abnormal termination so its mark stays gone.
+ * The acknowledgement is machine-local application data and never touches a
+ * project document.
+ * @param {object} body - POSTed body naming the Session and its boundary seq.
+ * @param {object} context - Host context holding the tracker and the store.
+ * @returns {Promise<Response>} the JSON answer.
+ */
+async function serveDismissInterrupted(body, context) {
+  const tracker = context.interruptedTracker?.()
+  if (tracker === undefined) {
+    return json({
+      ok: false,
+      code: 'interrupted-unavailable',
+      message: 'the session log service is unavailable in this environment',
+    }, 400)
+  }
+  try {
+    const sessionId = requireText(body.sessionId, 'sessionId', 200)
+    const seq = body.seq
+    if (typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq < 0) {
+      throw new OpError('invalid-argument', 'seq must be a non-negative integer')
+    }
+    await context.dismissInterrupted(sessionId, seq)
+    return json({ ok: true, value: { sessionId, seq } })
+  } catch (error) {
+    if (error instanceof OpError) return json({ ok: false, code: error.code, message: error.message }, 400)
+    throw error
+  }
 }
 
 /**
@@ -1050,13 +1255,45 @@ async function createDirectoryFallback(parent, name) {
  */
 export function apply(ctx) {
   const store = new WorkspaceStore(join(dshHome(), 'workspace-magic', 'groups.json'))
+  /**
+   * Acknowledged abnormal terminations. Kept in its own machine-local document
+   * beside the groups: it is per-Session state that never belongs in a project
+   * store, and an unreadable project document must never block acknowledging an
+   * interruption.
+   */
+  const dismissed = new DismissedStore(join(dshHome(), 'workspace-magic', 'interrupted.json'))
   /** Application-wide terminal manager; assigned once the subprocess provider is active. */
   let terminalManager
   /** Per-Session last-event wall-clock times, fed by committed session events. */
   const sessionActivity = createSessionActivityTracker()
   sessionActivity.attach(ctx)
+  /** Per-Session newest turn boundary, fed by committed events and cold log reads. */
+  const interrupted = createInterruptedTracker(dismissed)
+  interrupted.attach(ctx)
+  /** The one load of the acknowledgement document; every mark answer awaits it. */
+  let interruptedLoad
   const hostContext = {
     sessionActivity: () => sessionActivity,
+    interruptedTracker: () => interrupted,
+    /**
+     * Make sure the acknowledgements are in memory. A mark answered before
+     * that load would re-mark a Session the user already cleared, so the first
+     * answer waits for it; an unreadable document only silences the marks.
+     */
+    interruptedReady: async () => {
+      interruptedLoad ??= dismissed.read().catch((error) => {
+        ctx.logger.warn('workspace-magic: reading the acknowledged interruptions failed', error)
+      })
+      return interruptedLoad
+    },
+    /**
+     * Acknowledge one Session's abnormal termination. The acknowledgement is
+     * machine-local application data, like group membership, so it is written
+     * to its own document and never into a project one.
+     */
+    dismissInterrupted: async (sessionId, seq) => {
+      await dismissed.dismiss(sessionId, seq)
+    },
     /**
      * The application-wide terminal manager, once the subprocess provider is
      * active. Read through this closure on every request: the provider may
@@ -1175,6 +1412,10 @@ export function apply(ctx) {
     void store.read().catch((error) => {
       ctx.logger.warn('workspace-magic: reading the group document failed', error)
     })
+    // The acknowledgements decide whether a mark is shown at all, so they must
+    // be in memory before the first abnormal-termination answer. This is the
+    // same single load the answer itself awaits.
+    void hostContext.interruptedReady()
     return () => {}
   }, 'workspace-magic: warm group store')
 
@@ -1202,8 +1443,10 @@ export function apply(ctx) {
   ctx.inject(['sessionQuery'], (scope) => {
     const service = scope.sessionQuery
     sessionActivity.setQuery(service)
+    interrupted.setQuery(service)
     scope.effect?.(() => () => {
       if (sessionActivity.isCurrentQuery(service)) sessionActivity.setQuery(undefined)
+      if (interrupted.isCurrentQuery(service)) interrupted.setQuery(undefined)
     }, 'workspace-magic: session activity query')
   })
 

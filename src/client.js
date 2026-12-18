@@ -85,7 +85,7 @@ window.__ModuleLoader__.load({
       IconEllipsisOutlineRegular, IconFolderOpenRegular,
       IconLayersOutlineRegular,
       IconNewChatOutlineRegular,
-      IconPinOutlineRegular,
+      IconPinFillRegular, IconPinOutlineRegular,
       IconPlayOutlineRegular, IconSettingsOutlineRegular,
       IconPlusOutlineRegular, IconTriangleRightFillRegular,
       IconTerminalOutlineRegular,
@@ -281,6 +281,7 @@ window.__ModuleLoader__.load({
       'notice.moved': '已把会话移入「{name}」',
       'notice.removed': '已把会话移出「{name}」',
       'notice.ungrouped': '已把会话移出分组',
+      'notice.forkedIn': '分叉的会话已加入「{name}」',
       'notice.edited': '已保存「{name}」的修改',
       'notice.deleted': '已删除分组「{name}」',
       'edit.title': '修改分组',
@@ -302,7 +303,13 @@ window.__ModuleLoader__.load({
       'topic.status.unread': '未读',
       'topic.status.failed': '报错',
       'topic.status.critical': '严重异常',
+      'topic.row.interrupted': '异常终止',
+      'topic.row.interruptedHint': '这个会话的上一个回合被异常关闭打断，工具调用的结果可能未知；打开会话即可继续。',
+      'interrupted.dismiss': '取消异常终止标签',
+      'interrupted.dismissed': '已取消异常终止标签',
+      'interrupted.failed': '取消异常终止标签失败',
       'topic.row.archived': '已归档',
+      'topic.row.pinned': '已置顶',
       'topic.archivedHint': '已归档会话暂时无法打开，取消归档后才能查看',
       'topic.draft': '未命名',
       'topic.newSession': '新会话',
@@ -472,6 +479,7 @@ window.__ModuleLoader__.load({
       'notice.moved': 'Session moved into "{name}"',
       'notice.removed': 'Session removed from "{name}"',
       'notice.ungrouped': 'Session removed from its group',
+      'notice.forkedIn': 'Forked session joined "{name}"',
       'notice.edited': 'Changes saved for "{name}"',
       'notice.deleted': 'Group "{name}" deleted',
       'edit.title': 'Edit group',
@@ -493,7 +501,13 @@ window.__ModuleLoader__.load({
       'topic.status.unread': 'Unread',
       'topic.status.failed': 'Error',
       'topic.status.critical': 'Critical error',
+      'topic.row.interrupted': 'Abnormally terminated',
+      'topic.row.interruptedHint': 'The last turn of this session was cut off by an abnormal shutdown, so tool results may be unknown; open the session to continue.',
+      'interrupted.dismiss': 'Dismiss abnormal-termination mark',
+      'interrupted.dismissed': 'Abnormal-termination mark dismissed',
+      'interrupted.failed': 'Could not dismiss the abnormal-termination mark',
       'topic.row.archived': 'Archived',
+      'topic.row.pinned': 'Pinned',
       'topic.archivedHint': 'Archived sessions cannot be opened. Unarchive it to view.',
       'topic.draft': 'Untitled',
       'topic.newSession': 'New session',
@@ -779,6 +793,14 @@ window.__ModuleLoader__.load({
 .wsm-topicSessionRow[data-selected='true']{background:var(--dsw-alias-interactive-bg-hover)}
 .wsm-topicSessionRow[data-archived='true']{color:var(--dsw-alias-label-tertiary)}
 .wsm-topicSlot{flex:none;width:16px;display:inline-flex;align-items:center;justify-content:center}
+/* Pinned Session glyph, mirroring the shipped pinIndicator box so the row
+   rhythm matches the native list; the caption color keeps it quiet. */
+.wsm-topicPin{flex:none;width:16px;height:20px;margin-left:6px;display:inline-flex;align-items:center;justify-content:center;color:var(--dsw-alias-label-caption)}
+/* Abnormal-termination logo: its own fixed cell between the title and the
+   time, so it never shares the 16px status slot and never shifts the title.
+   The glyph is drawn in the shared error token, so it reads as red in every
+   theme. */
+.wsm-topicInterrupted{flex:none;width:16px;height:16px;display:inline-flex;align-items:center;justify-content:center;color:var(--dsw-alias-state-error-primary)}
 .wsm-visuallyHidden{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
 .wsm-topicTitle{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .wsm-topicTime{flex:none;font-size:12px;line-height:16px;color:var(--dsw-alias-label-tertiary)}
@@ -3946,10 +3968,115 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
       return changed ? next : previous
     }
 
+    /**
+     * Merge one Host answer over the known abnormal-termination marks.
+     *
+     * The answer is authoritative for the Sessions it was asked about: a
+     * Session the Host no longer reports as cut off — because a new turn
+     * superseded the interruption, or because the user dismissed it — leaves
+     * the table, so a mark can never outlive the fact it stands for. Sessions
+     * this answer did not cover keep their mark, so a single-Session refresh
+     * cannot drop the rest of the sidebar's marks. An acknowledgement this
+     * browser already knows wins over an answer that was still in flight when
+     * the user dismissed the mark, so a dismissed logo does not flicker back
+     * for one poll; a later interruption carries a higher seq and shows again.
+     * @param {Record<string, number>} previous - marks currently shown.
+     * @param {readonly string[]} sessionIds - Sessions the answer covers.
+     * @param {unknown} marks - the Host's `interrupted` table, id → boundary seq.
+     * @param {Record<string, number>} dismissed - id → highest acknowledged seq.
+     * @returns {Record<string, number>} the next table, or `previous` when nothing changed.
+     */
+    function mergeInterruptedMarks(previous, sessionIds, marks, dismissed) {
+      const known = typeof previous === 'object' && previous !== null ? previous : {}
+      const answer = typeof marks === 'object' && marks !== null ? marks : {}
+      const floors = typeof dismissed === 'object' && dismissed !== null ? dismissed : {}
+      const next = { ...known }
+      let changed = false
+      for (const sessionId of sessionIds) {
+        const seq = answer[sessionId]
+        const marked = typeof seq === 'number' && Number.isSafeInteger(seq) && seq >= 0
+          && (floors[sessionId] ?? -1) < seq
+        if (marked) {
+          if (next[sessionId] === seq) continue
+          next[sessionId] = seq
+          changed = true
+        } else if (sessionId in next) {
+          delete next[sessionId]
+          changed = true
+        }
+      }
+      return changed ? next : previous
+    }
+
+    /**
+     * The abnormal-termination marks the Host reports, plus the user's
+     * acknowledgements. The marks are derived from each Session's log, so this
+     * source stores nothing but the dismissal floors; the Host writes the
+     * acknowledgement itself before `dismiss` resolves.
+     */
+    function createInterruptedSource() {
+      const store = createStore({})
+      /** sessionId → highest acknowledged boundary seq. */
+      let acknowledged = {}
+      return {
+        store,
+        /** Apply one Host answer about the given Sessions. */
+        apply(sessionIds, marks) {
+          const previous = store.getSnapshot()
+          const next = mergeInterruptedMarks(previous, sessionIds, marks, acknowledged)
+          if (next !== previous) store.set(next)
+        },
+        /** Whether one Session is currently marked. */
+        isMarked(sessionId) { return store.getSnapshot()[sessionId] !== undefined },
+        /** The boundary seq the Host reported for one marked Session. */
+        seqOf(sessionId) { return store.getSnapshot()[sessionId] },
+        /**
+         * Dismiss one mark. The Host persists the acknowledgement first, so a
+         * failed write leaves the mark exactly where it was.
+         */
+        async dismiss(sessionId, seq) {
+          await call('dismissInterrupted', { sessionId, seq })
+          acknowledged = { ...acknowledged, [sessionId]: Math.max(acknowledged[sessionId] ?? -1, seq) }
+          const current = store.getSnapshot()
+          const marked = current[sessionId]
+          if (marked === undefined || marked > seq) return
+          const next = { ...current }
+          delete next[sessionId]
+          store.set(next)
+        },
+      }
+    }
+
     function TopicTime({ at, now, t }) {
       const label = relativeLabel(at, now, t)
       if (label === undefined) return null
       return h('span', { className: 'wsm-topicTime', 'aria-hidden': 'true' }, label)
+    }
+
+    /**
+     * The abnormal-termination logo: a filled disc with an exclamation mark cut
+     * out of it, drawn in one path with `evenodd` so the whole glyph carries
+     * the single error color and needs no second (background) color to stay
+     * legible in either theme.
+     * @param {object} props - `size` in px, the accessible `label`, and the hover `hint`.
+     * @returns the glyph element.
+     */
+    function InterruptedLogo({ size = 14, label, hint }) {
+      return h('span', {
+        className: 'wsm-topicInterrupted',
+        role: 'img',
+        'aria-label': label,
+        title: hint ?? label,
+      }, h('svg', {
+        width: size,
+        height: size,
+        viewBox: '0 0 16 16',
+        fill: 'currentColor',
+        fillRule: 'evenodd',
+        'aria-hidden': 'true',
+      }, h('path', {
+        d: 'M8 1a7 7 0 1 0 0 14A7 7 0 0 0 8 1ZM7.2 4.4h1.6v4.4a.8.8 0 0 1-1.6 0ZM8 10.6a.95.95 0 1 0 0 1.9.95.95 0 0 0 0-1.9Z',
+      })))
     }
 
     const TOPIC_INDICATOR_PRIORITY = { running: 1, unread: 2, failed: 3, critical: 4 }
@@ -4448,6 +4575,12 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
             : h('span', { key: 'label', className: 'wsm-visuallyHidden' }, status.label),
         ]),
         h('span', { key: 'title', className: 'wsm-topicTitle' }, row.title),
+        // The abnormal-termination logo sits in its own cell between the title
+        // and the time, so it never shares the 16px status slot and never
+        // shifts the title. It is always visible, unlike the hover strip.
+        row.interrupted === true
+          ? h(InterruptedLogo, { key: 'interrupted', size: 14, label: t('topic.row.interrupted'), hint: t('topic.row.interruptedHint') })
+          : null,
         h(TopicTime, { key: 'time', at: row.updatedAt, now, t }),
         // Hover/focus actions strip: the shipped ellipsis menu button for the
         // same session menu target, with the same size and opener contract.
@@ -4477,6 +4610,17 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
           : null,
         row.archived
           ? h('span', { key: 'archived', className: 'wsm-topicBadge' }, t('topic.row.archived'))
+          : null,
+        // Same pinned glyph as the shipped row: a filled pin before the hover
+        // actions, always visible, with the shipped tooltip label.
+        row.pinned === true && row.archived !== true
+          ? h('span', {
+              key: 'pinned',
+              className: 'wsm-topicPin',
+              role: 'img',
+              'aria-label': t('topic.row.pinned'),
+              title: t('topic.row.pinned'),
+            }, h(IconPinFillRegular, { size: 14 }))
           : null,
       ])
     }
@@ -4737,7 +4881,7 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
      * only while topic mode is on. The native header and its three controls
      * are never replaced.
      */
-    function TopicHost({ useMode, useOrder, useContextMenu, useSessions, useWorkspaces, useSessionStatus, useMenuFacts, useHostInfo, usePanelInfo, groups, actions, notify, onFallback, t }) {
+    function TopicHost({ useMode, useOrder, useContextMenu, useSessions, useWorkspaces, useSessionStatus, useMenuFacts, useHostInfo, usePanelInfo, groups, interrupted, actions, notify, onFallback, t }) {
       const mode = useMode(state => state)
       const orderMode = useOrder(state => state)
       const contextMenu = useContextMenu()
@@ -4805,6 +4949,7 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
             home,
             getTriggerProps: contextMenu?.getTriggerProps ?? (() => ({})),
             groups,
+            interrupted,
             actions,
             notify,
             t,
@@ -4818,7 +4963,7 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
      * switch or reload re-derives them.
      */
     function TopicView(props) {
-      const { useSessions, useWorkspaces, useSessionStatus, panelActive, orderMode, menuFacts, home, getTriggerProps, groups, actions, notify, t } = props
+      const { useSessions, useWorkspaces, useSessionStatus, panelActive, orderMode, menuFacts, home, getTriggerProps, groups, interrupted, actions, notify, t } = props
       const list = useSessions(state => state)
       const workspacesState = useWorkspaces(state => state)
       const statusMap = useSessionStatus(state => state)
@@ -4827,12 +4972,22 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
       const byId = list?.byId ?? {}
       const workspaceItems = workspacesState?.items ?? []
       const archivedIds = workspacesState?.archivedSessionIds
+      // The shipped browser pins Sessions with the Workspaces service's
+      // pinnedSessionIds; the topic view reads the same list so pin/unpin in
+      // either view keeps both in agreement.
+      const pinnedIds = workspacesState?.pinnedSessionIds
       const statusOf = (sessionId) => typeof statusMap?.get === 'function' ? statusMap.get(sessionId) : undefined
       // Subscribe, not just read: group adds, renames, and deletes must
       // re-render this view even when no session moved.
       const groupsState = useSyncExternalStore(
         groups.store.subscribe,
         groups.store.getSnapshot,
+      )
+      // Abnormal-termination marks, derived from each Session's log by the
+      // Host; this view only mirrors them and keeps the dismissal floors.
+      const interruptedMarks = useSyncExternalStore(
+        interrupted.store.subscribe,
+        interrupted.store.getSnapshot,
       )
       // Displayed relative times can refresh on inspection without advancing
       // the activity clock that controls ordering and automatic folding.
@@ -5067,6 +5222,9 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
             if (times === null || typeof times !== 'object') return
             setSessionEventTimes(previous => mergeSessionEventTimes(previous, times))
             setSessionViewTimes(previous => mergeSessionEventTimes(previous, value.viewTimes))
+            // The same answer carries the abnormal-termination marks; an
+            // older Host without them leaves the known marks untouched.
+            if (value.interrupted !== undefined) interrupted.apply(sessionIds, value.interrupted)
           } catch {
             // No Host activity endpoint (older Host) or a transient request
             // failure: recency keeps using the native Session summary time.
@@ -5099,6 +5257,9 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
             if (sessionActivityCancelledRef.current || value === null || typeof value !== 'object') return
             setSessionEventTimes(previous => mergeSessionEventTimes(previous, value.times))
             setSessionViewTimes(previous => mergeSessionEventTimes(previous, value.viewTimes))
+            // Opening the Session resumes it, which stores the repair and
+            // starts the next turn; the marks follow that answer at once.
+            if (value.interrupted !== undefined) interrupted.apply([sessionId], value.interrupted)
           })
           .catch((error) => {
             console.error('[wsm] 会话交付查看时间刷新失败：', error)
@@ -5277,6 +5438,10 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
         () => new Set(archivedIds ?? []),
         [archivedIds],
       )
+      const pinnedSet = useMemo(
+        () => new Set(pinnedIds ?? []),
+        [pinnedIds],
+      )
       // Keep the currently opened blank Session visible as an untitled draft
       // row while the user composes. The first message turns it into a normal
       // row; switching away before sending removes the draft row immediately.
@@ -5381,16 +5546,20 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
        */
       const orderTopicSessionsNow = (sessionIds) => {
         const drafts = []
+        const pinned = []
         const active = []
         const rest = []
         for (const sessionId of sessionIds) {
           if (byId[sessionId]?.blank === true) drafts.push(sessionId)
+          else if (pinnedSet.has(sessionId)) pinned.push(sessionId)
           else if (intrinsicActiveSessionIds.has(sessionId)) active.push(sessionId)
           else rest.push(sessionId)
         }
         if (orderMode === 'manual') return [...drafts, ...sessionIds.filter(id => !drafts.includes(id))]
-        if (orderMode === 'updated') return [...drafts, ...byUpdatedAt([...active, ...rest])]
-        return [...drafts, ...active, ...rest]
+        if (orderMode === 'updated') return [...drafts, ...byUpdatedAt([...pinned, ...active, ...rest])]
+        // Pinned Sessions lead the "activity first" order too, right after
+        // drafts, so a pin keeps its session above ordinary activity.
+        return [...drafts, ...pinned, ...active, ...rest]
       }
       /**
        * The last order rendered for each list while a Workspace-click hold is
@@ -5572,6 +5741,8 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
           critical: summary.formatStatus === 'migration-required',
           running: (status?.running ?? summary?.running) === true,
           archived: archivedSet.has(sessionId),
+          pinned: pinnedSet.has(sessionId),
+          interrupted: interruptedMarks[sessionId] !== undefined,
         }
         return h(TopicSessionRow, {
           key: sessionId,
@@ -6013,6 +6184,57 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
 
         /** Run an operation and ignore its rejection after it was reported. */
         const attempt = (text, run) => { void report(text, run).catch(() => {}) }
+
+        /**
+         * Forked Sessions inherit the source Session's group position. The
+         * shipped fork places its child only in the native manual order; it
+         * knows nothing about this plugin's groups, so without this wrapper the
+         * child would drop into the Workspace's ungrouped list. The wrapper
+         * chains onto `sessions.fork`'s own `onCreated` (which the Host's
+         * `placeFork` also runs through), so both placements happen. Side
+         * conversations are excluded: they live under their source in the chat
+         * view, never as sidebar rows, so adding them to a group would only
+         * clutter the tree. The child also snapshots the group's current
+         * assembled prompt like any Session started from the group — a fork
+         * re-composes its system prompt from scratch, so without a snapshot it
+         * would silently lose the group context its source had.
+         */
+        const WRAPPED_FORK = Symbol('workspace-magic.fork')
+        const wrapForkInheritance = () => {
+          const sessions = ctx.sessions
+          if (typeof sessions?.fork !== 'function') return
+          if (sessions.fork[WRAPPED_FORK] === true) return
+          const original = sessions.fork.bind(sessions)
+          const wrapped = async (opts = {}) => {
+            const sourceId = opts.sessionId
+            const state = groups.store.getSnapshot()
+            const owner = state.status === 'ready' && typeof sourceId === 'string'
+              ? state.groups.find(group => group.sessionIds.includes(sourceId))
+              : undefined
+            const inherits = owner !== undefined && opts.origin !== 'side'
+            if (!inherits) return original(opts)
+            const prompt = assemblePrompt(ancestorsOf(owner.id))
+            return original({
+              ...opts,
+              onCreated: (childId) => {
+                try { opts.onCreated?.(childId) } catch (error) {
+                  console.warn('[wsm] 分叉回调失败：', error)
+                }
+                attempt(t('error.group'), async () => {
+                  await mutate('addSession', {
+                    id: owner.id,
+                    sessionId: childId,
+                    ...(prompt.trim() === '' ? {} : { prompt }),
+                  })
+                  notify(t('notice.forkedIn', { name: owner.name }))
+                })
+              },
+            })
+          }
+          wrapped[WRAPPED_FORK] = true
+          sessions.fork = wrapped
+        }
+        wrapForkInheritance()
 
         /**
          * Concatenate the prompts of one ancestor chain (root first) into the

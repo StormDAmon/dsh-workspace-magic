@@ -95,7 +95,7 @@ test('selection never removes real activity from the ordering partition', () => 
   }
 })
 
-function orderScope({ order = 'active', intrinsicActive = [], sessions = {} } = {}) {
+function orderScope({ order = 'active', intrinsicActive = [], pinned = [], sessions = {} } = {}) {
   const definition = client.match(
     /^      const orderTopicSessionsNow = \(sessionIds\) => \{[\s\S]*?^      \}$/m,
   )[0]
@@ -110,6 +110,7 @@ function orderScope({ order = 'active', intrinsicActive = [], sessions = {} } = 
     byId: sessions,
     orderMode: order,
     intrinsicActiveSessionIds: new Set(intrinsicActive),
+    pinnedSet: new Set(pinned),
   }
   const run = vm.runInNewContext(`${byUpdatedAt}\n${definition}\norderTopicSessionsNow`, scope)
   // The VM realm's arrays fail deepStrictEqual's prototype check; copy to host.
@@ -157,5 +158,14 @@ test('manual and updated orderings keep their existing behavior', () => {
     updated(['idle1', 'sel', 'work', 'idle2']),
     ['work', 'sel', 'idle2', 'idle1'],
     'updated sorts purely by recency',
+  )
+})
+
+test('a pinned Session leads the activity order, above unpinned activity', () => {
+  const order = orderScope({ intrinsicActive: ['work'], pinned: ['idle1'], sessions: talks })
+  assert.deepEqual(
+    order(['idle1', 'sel', 'work', 'idle2', 'fresh']),
+    ['idle1', 'work', 'sel', 'idle2', 'fresh'],
+    'the pinned row leads even while idle; unpinned rows keep their relative order',
   )
 })
