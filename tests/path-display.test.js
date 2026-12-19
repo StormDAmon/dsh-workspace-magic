@@ -130,7 +130,7 @@ test('every path-bearing surface uses the shared path components', () => {
   for (const marker of [
     /h\(PathText, \{ key: 'path', as: 'div', className: 'wsm-hint', text: listing\?\.path \?\? value \}\)/,
     /h\(PathText, \{ key: 'path', as: 'div', className: 'wsm-hint', text: listing\?\.path \?\? value\.cwd \}\)/,
-    /h\(PathText, \{ key: 'cwd', className: 'wsm-execCwd', text: execution\.cwd/,
+    /h\(PathText, \{[\s\S]{0,200}key: 'cwd',[\s\S]{0,200}className: 'wsm-execCwd',[\s\S]{0,200}text: execution\.cwd\.trim\(\) === '' \? t\('exec\.cwd\.workspace'\) : execution\.cwd/,
     /h\(PathText, \{ key: 'path', as: 'div', className: 'wsm-topicHoverPath', text: abbreviateHomePath\(workspace\.path, home\) \}\)/,
     /h\(PathText, \{ key: 'path', as: 'div', className: 'wsm-topicHoverPath'/,
   ]) {

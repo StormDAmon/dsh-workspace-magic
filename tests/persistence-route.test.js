@@ -418,6 +418,26 @@ test('directoryList takes a relative group directory against its Workspace', asy
   }
 })
 
+test('directoryList spells the picked directory the way a group stores it', async () => {
+  const m = machine()
+  try {
+    mkdirSync(join(m.projectA, 'docs', 'guide'), { recursive: true })
+    const host = fakeHost(workspaces(m))
+    apply(host.ctx)
+    // A child of the Workspace arrives as a forward-slash relative path, so
+    // Browse fills the group field with the machine-independent form.
+    const inside = await post(host.route(), { op: 'directoryList', workspaceId: 'ws-a' })
+    assert.equal(inside.body.value.listing.relativePath, '.')
+    const docs = await post(host.route(), { op: 'directoryList', path: './docs', workspaceId: 'ws-a' })
+    assert.equal(docs.body.value.listing.relativePath, './docs')
+    // Without a named Workspace, or outside the root, the absolute path wins.
+    const absolute = await post(host.route(), { op: 'directoryList', path: join(m.projectA, 'docs') })
+    assert.equal(absolute.body.value.listing.relativePath, join(m.projectA, 'docs'))
+  } finally {
+    m.restore()
+  }
+})
+
 test('directoryList defaults an empty group directory to its Workspace root', async () => {
   const m = machine()
   try {
@@ -442,6 +462,36 @@ test('directoryList defaults an empty group directory to its Workspace root', as
     const withoutWorkspace = await post(host.route(), { op: 'directoryList' })
     assert.equal(withoutWorkspace.body.ok, true)
     assert.equal(withoutWorkspace.body.value.listing.path, m.home)
+  } finally {
+    m.restore()
+  }
+})
+
+test('listEntries names a Workspace and spells entries its Workspace-relative way', async () => {
+  const m = machine()
+  try {
+    mkdirSync(join(m.projectA, 'docs'), { recursive: true })
+    writeFileSync(join(m.projectA, 'docs', 'README.md'), 'hi')
+    const host = fakeHost(workspaces(m))
+    apply(host.ctx)
+
+    // An omitted path starts at the named Workspace root, a relative one is
+    // taken against it, and every answer carries relative spellings.
+    const root = await post(host.route(), { op: 'listEntries', workspaceId: 'ws-a' })
+    assert.equal(root.body.ok, true)
+    assert.equal(root.body.value.path, m.projectA)
+    assert.equal(root.body.value.relativePath, '.')
+
+    const level = await post(host.route(), { op: 'listEntries', path: './docs', workspaceId: 'ws-a' })
+    assert.equal(level.body.ok, true)
+    assert.equal(level.body.value.path, join(m.projectA, 'docs'))
+    assert.equal(level.body.value.relativePath, './docs')
+    const file = level.body.value.entries.find(entry => entry.name === 'README.md')
+    assert.equal(file.relativePath, './docs/README.md')
+    // No named Workspace keeps the absolute spelling.
+    const outside = await post(host.route(), { op: 'listEntries', path: m.projectA })
+    assert.equal(outside.body.ok, true)
+    assert.equal(outside.body.value.relativePath, m.projectA)
   } finally {
     m.restore()
   }

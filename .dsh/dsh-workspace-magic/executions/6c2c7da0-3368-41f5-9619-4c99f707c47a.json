@@ -3,9 +3,9 @@
 
   "name": "发布npm",
 
-  "command": "./scripts/发布npm.sh",
+  "command": "python3 ./scripts/发布npm.py",
 
-  "cwd": "/Users/damon/本地code/dsh-workspace-magic",
+  "cwd": "",
 
   "mode": "terminal",
 

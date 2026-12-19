@@ -64,7 +64,8 @@ function parseExecution(value) {
   if (typeof workspaceId !== 'string' || workspaceId === '') return undefined
   if (typeof name !== 'string' || name.trim() === '') return undefined
   if (typeof command !== 'string' || command.trim() === '') return undefined
-  if (typeof cwd !== 'string' || cwd.trim() === '') return undefined
+  // An empty cwd is valid: the execution then runs in its Workspace root.
+  if (typeof cwd !== 'string') return undefined
   if (mode !== 'terminal' && mode !== 'background') return undefined
   if (typeof createdAt !== 'number' || !Number.isFinite(createdAt)) return undefined
   return {
