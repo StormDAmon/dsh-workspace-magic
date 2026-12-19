@@ -159,9 +159,11 @@ window.__ModuleLoader__.load({
       'execMenu.workspaceHeader': '工作区「{name}」的执行',
       'exec.name': '名称',
       'exec.command': '指令',
+      'exec.command.hint': '为了保障跨平台兼容性，一定要用相对路径',
       'exec.command.placeholder': '填写 shell 指令（Windows 可填 bat 指令），例如：npm run build',
       'exec.cwd': '运行目录',
-      'exec.cwd.placeholder': '输入目录路径，或点击浏览选择',
+      'exec.cwd.placeholder': '留空等于工程根目录；也可输入或点击浏览选择',
+      'exec.cwd.workspace': '工程路径',
       'exec.browse': '浏览',
       'exec.insertFile': '插入文件',
       'exec.insertFile.title': '选择文件或文件夹',
@@ -357,9 +359,11 @@ window.__ModuleLoader__.load({
       'execMenu.workspaceHeader': 'Executions in workspace "{name}"',
       'exec.name': 'Name',
       'exec.command': 'Command',
+      'exec.command.hint': 'Use relative paths for cross-platform compatibility',
       'exec.command.placeholder': 'A shell command (or a bat command on Windows), for example: npm run build',
       'exec.cwd': 'Working directory',
-      'exec.cwd.placeholder': 'Enter a directory path, or browse to choose one',
+      'exec.cwd.placeholder': 'Leave empty to use the project root; type or browse to choose one',
+      'exec.cwd.workspace': 'Project path',
       'exec.browse': 'Browse',
       'exec.insertFile': 'Insert file',
       'exec.insertFile.title': 'Choose a file or folder',
@@ -552,6 +556,7 @@ window.__ModuleLoader__.load({
 .wsm-form{display:flex;flex-direction:column;gap:12px;width:100%;min-width:0}
 .wsm-field{display:flex;flex-direction:column;gap:6px;min-width:0}
 .wsm-fieldLabel{font-size:13px;line-height:20px;font-weight:500;color:var(--dsw-alias-label-primary)}
+.wsm-fieldHint{font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary);font-weight:400}
 .wsm-hint{font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}
 .wsm-persistLabel{display:flex;align-items:center;gap:6px;min-width:0}
 .wsm-persistName{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -2840,8 +2845,11 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
         setBrowserOpen(false)
         setError('')
       }
+      /** Accept the picked directory, preferring its Workspace-relative form. */
       const acceptDirectory = (path) => {
-        onChange(path)
+        onChange(listing !== null && path === listing.path && typeof listing.relativePath === 'string'
+          ? listing.relativePath
+          : path)
         setBrowserOpen(false)
       }
       const fallbackDirectoryBrowser = browserOpen
@@ -3185,6 +3193,39 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
     /** Run modes offered by the execution editor, in display order. */
     const EXEC_MODES = ['terminal', 'background']
 
+    /**
+     * True when a stored cwd uses the Workspace-relative spelling the group
+     * directories save (`./docs`, `.`, never `~`, never an absolute path).
+     * Purely literal: no filesystem is consulted, and Windows drive letters
+     * compare case-insensitively like the Host's own rule.
+     */
+    function isRelativeCwd(cwd) {
+      if (typeof cwd !== 'string') return false
+      const trimmed = cwd.trim()
+      if (trimmed === '' || trimmed.startsWith('~')) return false
+      if (trimmed.startsWith('/') || trimmed.startsWith('\\')) return false
+      // Windows drive (`C:\…`, `C:/…`) or UNC (`\\srv\share`) means absolute.
+      return !/^[a-zA-Z]:[\\/]/.test(trimmed)
+    }
+
+    /**
+     * Join a Workspace root with the stored relative spelling, keeping the
+     * root's own separators so Windows gets backslashes and POSIX slashes.
+     */
+    function composeWorkspacePath(root, relative) {
+      const trimmed = relative.trim()
+      const stem = trimmed === '.' ? '' : trimmed.startsWith('./')
+        ? trimmed.slice(2)
+        : (trimmed.startsWith('.\\') ? trimmed.slice(2) : trimmed)
+      const parts = stem.split(/[\\/]/).filter(part => part !== '' && part !== '.')
+      if (parts.length === 0) return root
+      const separator = root.includes('\\') ? '\\' : '/'
+      return root.endsWith('/') || root.endsWith('\\')
+        ? root + parts.join(separator)
+        : `${root}${separator}${parts.join(separator)}`
+    }
+
+
     /** The editor fields of one execution, or blanks for a new one. */
     function executionDraft(execution) {
       return {
@@ -3201,7 +3242,7 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
      * Host's directory picker when the deployment offers one and falls back to
      * an in-app directory listing otherwise.
      */
-    function ExecutionFields({ value, onChange, t, browse, submitRef, renderFactorySlot }) {
+    function ExecutionFields({ value, onChange, t, browse, submitRef, renderFactorySlot, workspaceId }) {
       const idBase = useId()
       const [browserOpen, setBrowserOpen] = useState(false)
       const [listing, setListing] = useState(null)
@@ -3247,7 +3288,13 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
         setPendingCaret(null)
       }, [pendingCaret])
       /** Replace the remembered selection with the picked path, or append at the caret. */
-      const insertCommandPath = (path) => {
+      /**
+       * Replace the remembered selection with the picked path, or append at the
+       * caret. A Workspace-relative spelling wins over an absolute one when the
+       * Host supplied one, so the inserted path survives a project clone.
+       */
+      const insertCommandPath = (path, relativePath) => {
+        const inserted = typeof relativePath === 'string' && relativePath !== '' ? relativePath : path
         const current = value.command
         const selection = commandSelectionRef.current ?? {
           start: current.length,
@@ -3255,8 +3302,8 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
         }
         const start = Math.max(0, Math.min(selection.start, current.length))
         const end = Math.max(start, Math.min(selection.end, current.length))
-        onChange({ ...value, command: current.slice(0, start) + path + current.slice(end) })
-        setPendingCaret(start + path.length)
+        onChange({ ...value, command: current.slice(0, start) + inserted + current.slice(end) })
+        setPendingCaret(start + inserted.length)
       }
       /** List one directory level with both files and folders for the insert-file picker. */
       const loadFileEntries = async (path) => {
@@ -3268,7 +3315,7 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
         setFileLoading(true)
         setFileError('')
         try {
-          const result = await browse.listEntries(path)
+          const result = await browse.listEntries(path, workspaceId)
           if (request !== fileRequestRef.current) return null
           setFileListing(result)
           setFileSelected(typeof result.selected === 'string' && result.selected !== '' ? result.selected : null)
@@ -3341,9 +3388,12 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
         setFilePathBusy(false)
       }
       const confirmFilePicker = () => {
+        const pickedEntry = fileSelected !== null
+          ? (fileListing?.entries ?? []).find(entry => entry.path === fileSelected)
+          : undefined
         const picked = fileSelected ?? fileListing?.path
         if (typeof picked !== 'string' || picked === '') return
-        insertCommandPath(picked)
+        insertCommandPath(picked, pickedEntry?.relativePath ?? fileListing?.relativePath)
         closeFilePicker()
       }
       const loadListing = async (path) => {
@@ -3354,7 +3404,7 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
         setBrowseLoading(true)
         setBrowseError('')
         try {
-          setListing(await browse.directoryList(path))
+          setListing(await browse.directoryList(path, workspaceId))
         } catch (error) {
           setBrowseError(error instanceof Error ? error.message : String(error))
         } finally {
@@ -3369,8 +3419,8 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
         : undefined
       /** Stable listing call for the shipped in-app directory dialog. */
       const listDirectoryForDialog = useCallback((path) => browse.directoryList(
-        path === undefined ? browseStartRef.current : path,
-      ), [browse])
+        path === undefined ? browseStartRef.current : path, workspaceId,
+      ), [browse, workspaceId])
       /** Stable creation call for the shipped in-app directory dialog. */
       const createDirectoryForDialog = useCallback((path, name) => browse.directoryCreate(path, name), [browse])
       /** Open the in-app directory browser (the shipped dialog, never an OS chooser). */
@@ -3389,8 +3439,14 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
         setBrowserOpen(false)
         setBrowseError('')
       }
+      /** Accept the picked directory, preferring its Workspace-relative form. */
       const acceptDirectory = (path) => {
-        onChange({ ...value, cwd: path })
+        onChange({
+          ...value,
+          cwd: listing !== null && path === listing.path && typeof listing.relativePath === 'string'
+            ? listing.relativePath
+            : path,
+        })
         setBrowserOpen(false)
       }
       const fallbackDirectoryBrowser = browserOpen
@@ -3412,7 +3468,7 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
               key: 'pick',
               variant: 'primary',
               disabled: listing === null,
-              onClick: () => { if (listing !== null) { onChange({ ...value, cwd: listing.path }); setBrowserOpen(false) } },
+              onClick: () => { if (listing !== null) acceptDirectory(listing.path) },
             }, t('exec.browse.pick')),
           ],
         }, h('div', { className: 'wsm-form' }, [
@@ -3474,6 +3530,7 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
         h('div', { key: 'command', className: 'wsm-field' }, [
           h('div', { key: 'head', className: 'wsm-fieldHead' }, [
             h('label', { key: 'label', className: 'wsm-fieldLabel', htmlFor: fieldId('command') }, t('exec.command')),
+            h('span', { key: 'hint', className: 'wsm-fieldHint' }, t('exec.command.hint')),
             h(Button, {
               key: 'insert',
               variant: 'outline',
@@ -3511,7 +3568,6 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
               spellCheck: false,
               autoComplete: 'off',
               placeholder: t('exec.cwd.placeholder'),
-              'aria-required': 'true',
               onChange: (event) => { onChange({ ...value, cwd: event.target.value }) },
               onKeyDown: enterSubmits,
             }),
@@ -3642,7 +3698,7 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
                     },
                     onDoubleClick: () => {
                       if (entry.kind === 'file') {
-                        insertCommandPath(entry.path)
+                        insertCommandPath(entry.path, entry.relativePath)
                         closeFilePicker()
                       }
                     },
@@ -3726,7 +3782,7 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
           ],
         }, h('div', { className: 'wsm-form' }, h('div', { className: 'wsm-confirmName' }, target.name)))
       }
-      const ready = draft.name.trim() !== '' && draft.command.trim() !== '' && draft.cwd.trim() !== ''
+      const ready = draft.name.trim() !== '' && draft.command.trim() !== ''
       const submit = () => {
         if (!ready) return
         const payload = {
@@ -3777,6 +3833,7 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
         browse,
         submitRef,
         renderFactorySlot,
+        workspaceId: request.workspaceId,
       })))
     }
 
@@ -3841,7 +3898,12 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
                 execution.groupId === undefined
                   ? null
                   : h('span', { key: 'group', className: 'wsm-execBadge' }, groupPathOf(execution.groupId)),
-                h(PathText, { key: 'cwd', className: 'wsm-execCwd', text: execution.cwd, 'data-align': 'right' }),
+                h(PathText, {
+                  key: 'cwd',
+                  className: 'wsm-execCwd',
+                  text: execution.cwd.trim() === '' ? t('exec.cwd.workspace') : execution.cwd,
+                  'data-align': 'right',
+                }),
               ]),
               h('div', { key: 'command', className: 'wsm-execCommand', title: execution.command }, execution.command),
             ]),
@@ -5975,6 +6037,11 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
         ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'workspace-magic: dictionaries')
         const t = ctx.locale.bind(NS)
         const groups = createGroupsSource()
+
+        // Abnormal-termination marks live in their own store: the topic view
+        // subscribes to it and the Host answers feed it. Without this instance
+        // injected into the topic slot, `interrupted.store` is undefined and
+        // the whole topic view crashes on first render.
         const interrupted = createInterruptedSource()
         const dialogStore = createStore(null)
         const noticeStore = createStore(null)
@@ -6347,9 +6414,20 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
          */
         const runInTerminalDock = async (execution, background = false) => {
           try {
+            // An empty cwd means "the Workspace (project) root". A relative
+            // cwd (`./docs`, stored against the Workspace root so a project
+            // clone keeps it valid) must become absolute before the Host
+            // spawns the shell; an absolute one passes through untouched.
+            const root = workspacePath(execution.workspaceId)
+            const storedCwd = execution.cwd.trim()
+            const cwd = storedCwd === ''
+              ? (typeof root === 'string' ? root : '')
+              : (isRelativeCwd(storedCwd) && typeof root === 'string'
+                ? composeWorkspacePath(root, storedCwd)
+                : storedCwd)
             const info = await terminal.create({
               title: execution.name,
-              cwd: execution.cwd,
+              cwd,
               command: execution.command,
               ...(background ? { background: true } : {}),
             })
@@ -6704,7 +6782,7 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
                 id: 'new-execution',
                 label: t('execMenu.new'),
                 icon: { key: 'workspace-magic.run' },
-                run: () => { openDialog({ kind: 'execution.create', workspaceId, cwd: path }) },
+                run: () => { openDialog({ kind: 'execution.create', workspaceId, cwd: '' }) },
               },
             ]
             if (executions.length > 0) {
@@ -6964,7 +7042,7 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
                 id: 'new-execution',
                 label: t('execMenu.new'),
                 icon: { key: 'workspace-magic.run' },
-                run: () => { openDialog({ kind: 'execution.create', workspaceId: group.workspaceId, groupId: group.id, cwd: workspacePath(group.workspaceId) }) },
+                run: () => { openDialog({ kind: 'execution.create', workspaceId: group.workspaceId, groupId: group.id, cwd: '' }) },
               },
               ...(executions.length === 0 ? [] : [
                 {
@@ -7209,8 +7287,8 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
               hooks: { request: dialogStore, groups: groups.store },
               actions,
               browse: {
-                listEntries: async (path) => {
-                  const value = await call('listEntries', { path })
+                listEntries: async (path, workspaceId) => {
+                  const value = await call('listEntries', { path, workspaceId })
                   return {
                     path: value.path,
                     home: value.home,

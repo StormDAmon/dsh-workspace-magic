@@ -3,9 +3,9 @@
 
   "name": "本dsh安装",
 
-  "command": "./scripts/本dsh安装.sh",
+  "command": "python3 ./scripts/本dsh安装.py",
 
-  "cwd": "/Users/damon/本地code/dsh-workspace-magic",
+  "cwd": "",
 
   "mode": "background",
 

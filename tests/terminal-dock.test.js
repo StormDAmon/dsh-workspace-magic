@@ -70,8 +70,10 @@ test('a manual terminal starts in the Workspace of the Session in the main view'
 test('the foreground execution path creates a Host terminal tab instead of a sidebar terminal', () => {
   assert.doesNotMatch(client, /terminalCapabilities|runInTerminal\(/, 'the old sidebar terminal path is gone')
   assert.doesNotMatch(client, /sidebarRight\.openTab\(['"]terminal['"]\)/, 'no right-sidebar terminal tab is opened')
-  assert.match(client, /const runInTerminalDock = async \(execution, background = false\) => \{[\s\S]*?terminal\.create\(\{[\s\S]*?title: execution\.name,[\s\S]*?cwd: execution\.cwd,[\s\S]*?command: execution\.command,[\s\S]*?\.\.\.\(background \? \{ background: true \} : \{\}\),/,
+  assert.match(client, /const runInTerminalDock = async \(execution, background = false\) => \{[\s\S]*?terminal\.create\(\{[\s\S]*?title: execution\.name,[\s\S]*?cwd,[\s\S]*?command: execution\.command,[\s\S]*?\.\.\.\(background \? \{ background: true \} : \{\}\),/,
     'the execution name, directory and command go to the Host terminal manager')
+  assert.match(client, /const cwd = storedCwd === ''\s*\? \(typeof root === 'string' \? root : ''\)\s*: \(isRelativeCwd\(storedCwd\) && typeof root === 'string'\s*\? composeWorkspacePath\(root, storedCwd\)\s*: storedCwd\)/,
+    'an empty cwd falls back to the Workspace root and a relative cwd is resolved against it before the Host spawns the shell')
   assert.match(client, /const runExecution = \(execution\) => \{\s*if \(execution === undefined\) return\s*void runInTerminalDock\(execution, execution\.mode === 'background'\)/,
     'both modes run through the same terminal-tab path, flagged by mode')
   assert.match(client, /if \(background\) \{\s*notify\(t\('exec\.startedBackground', \{ name: execution\.name \}\)\)\s*watchBackgroundRun\(execution, info\)\s*\} else \{\s*terminal\.activate\(info\.id\)/,
@@ -80,6 +82,26 @@ test('the foreground execution path creates a Host terminal tab instead of a sid
     'a background create leaves the dock minimized and the selection alone')
   assert.match(client, /'exec\.mode\.foregroundHint': '[^']*终端面板/, 'the dialog explains the foreground behavior')
   assert.match(client, /'exec\.mode\.backgroundHint': '[^']*终端面板/, 'the dialog explains the background behavior')
+})
+
+test('relative cwd helpers classify and join the Workspace-relative spelling', () => {
+  const scope = vm.runInNewContext(
+    `${bundleFunction('isRelativeCwd')}\n${bundleFunction('composeWorkspacePath')}\n`
+    + '({ isRelativeCwd, composeWorkspacePath })',
+  )
+  assert.equal(scope.isRelativeCwd('./docs'), true)
+  assert.equal(scope.isRelativeCwd('.'), true)
+  assert.equal(scope.isRelativeCwd('docs'), true)
+  assert.equal(scope.isRelativeCwd('C:\\repo\\x'), false)
+  assert.equal(scope.isRelativeCwd('C:/repo/x'), false)
+  assert.equal(scope.isRelativeCwd('/repo/x'), false)
+  assert.equal(scope.isRelativeCwd('\\\\srv\\share'), false)
+  assert.equal(scope.isRelativeCwd('~/x'), false)
+  assert.equal(scope.isRelativeCwd(''), false)
+  assert.equal(scope.composeWorkspacePath('C:\\repo', './docs'), 'C:\\repo\\docs')
+  assert.equal(scope.composeWorkspacePath('C:\\repo', '.'), 'C:\\repo')
+  assert.equal(scope.composeWorkspacePath('/repo', './a/b'), '/repo/a/b')
+  assert.equal(scope.composeWorkspacePath('/repo/', './a'), '/repo/a')
 })
 
 test('background runs live in a terminal tab and never poll a host child process', async () => {

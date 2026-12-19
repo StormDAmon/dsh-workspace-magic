@@ -461,7 +461,9 @@ const OPERATIONS = {
     const workspaceId = requireText(payload.workspaceId, 'workspaceId', 200)
     const name = requireText(payload.name, 'name', MAX_EXECUTION_NAME_LENGTH)
     const command = requireText(payload.command, 'command', MAX_EXECUTION_COMMAND_LENGTH)
-    const cwd = requireText(payload.cwd, 'cwd', MAX_EXECUTION_CWD_LENGTH)
+    // An empty cwd means "run in the Workspace (project) root"; it resolves
+    // against the Workspace when the execution runs, not when it is saved.
+    const cwd = optionalText(payload.cwd, 'cwd', MAX_EXECUTION_CWD_LENGTH).trim()
     const mode = payload.mode === 'background' ? 'background' : 'terminal'
     if (payload.mode !== undefined && payload.mode !== 'terminal' && payload.mode !== 'background') {
       throw new OpError('invalid-argument', 'mode must be "terminal" or "background"')
@@ -497,7 +499,7 @@ const OPERATIONS = {
     }
     const name = requireText(payload.name, 'name', MAX_EXECUTION_NAME_LENGTH)
     const command = requireText(payload.command, 'command', MAX_EXECUTION_COMMAND_LENGTH)
-    const cwd = requireText(payload.cwd, 'cwd', MAX_EXECUTION_CWD_LENGTH)
+    const cwd = optionalText(payload.cwd, 'cwd', MAX_EXECUTION_CWD_LENGTH).trim()
     const mode = payload.mode === 'background' ? 'background' : 'terminal'
     if (payload.mode !== undefined && payload.mode !== 'terminal' && payload.mode !== 'background') {
       throw new OpError('invalid-argument', 'mode must be "terminal" or "background"')
@@ -536,16 +538,26 @@ const OPERATIONS = {
    * List one directory level for the execution editor's insert-file picker.
    * Both files and directories are returned, so the operator can insert either
    * a file's path or a folder's path into the command textarea.
+   * When `workspaceId` names a known Workspace, a relative `path` resolves
+   * against that Workspace root and the answer carries `relativePath`: the
+   * Workspace-relative spelling of the listed directory (or of the selected
+   * file's directory), so an inserted path stays correct after the project is
+   * cloned elsewhere.
    */
   listEntries(payload) {
     return {
-      run: async () => {
+      run: async (_document, context) => {
         const home = homedir()
+        const workspaceId = typeof payload.workspaceId === 'string' ? payload.workspaceId : undefined
         let target = typeof payload.path === 'string' && payload.path.trim() !== ''
           ? payload.path.trim()
-          : home
+          : undefined
+        if (target === undefined) target = context.workspacePath?.(workspaceId) ?? home
         if (target === '~') target = home
         else if (target.startsWith('~/') || target.startsWith('~\\')) target = join(home, target.slice(2))
+        else if (!isAbsolute(target) && context.workspacePath?.(workspaceId) !== undefined) {
+          target = resolve(context.workspacePath(workspaceId), target)
+        }
         if (!isAbsolute(target)) {
           throw new OpError('unreadable', `cannot list "${target}": not an absolute path`)
         }
@@ -570,6 +582,7 @@ const OPERATIONS = {
           throw new OpError('unreadable', error instanceof Error ? error.message : String(error))
         }
         const entries = []
+        const root = context.workspacePath?.(workspaceId)
         for (const dirent of dirents) {
           let kind = dirent.isDirectory() ? 'directory' : dirent.isFile() ? 'file' : undefined
           if (dirent.isSymbolicLink()) {
@@ -586,6 +599,7 @@ const OPERATIONS = {
             path: join(target, dirent.name),
             kind,
             hidden: dirent.name.startsWith('.'),
+            relativePath: toWorkspaceRelative(join(target, dirent.name), root),
           })
         }
         entries.sort((left, right) => {
@@ -600,7 +614,14 @@ const OPERATIONS = {
           if (parent === cursor) break
           cursor = parent
         }
-        return { path: target, home, crumbs, entries, selected }
+        return {
+          path: target,
+          home,
+          crumbs,
+          entries,
+          selected,
+          relativePath: toWorkspaceRelative(target, root),
+        }
       },
     }
   },
@@ -617,12 +638,22 @@ const OPERATIONS = {
    * Workspace root; without a known root it retains the lister's home default.
    */
   directoryList(payload) {
+    const workspaceId = typeof payload.workspaceId === 'string' ? payload.workspaceId : undefined
     return {
       run: async (_document, context) => ({
-        listing: await context.listDirectoryLevel(
-          typeof payload.path === 'string' ? payload.path : undefined,
-          typeof payload.workspaceId === 'string' ? payload.workspaceId : undefined,
-        ),
+        listing: await (async () => {
+          const listing = await context.listDirectoryLevel(
+            typeof payload.path === 'string' ? payload.path : undefined,
+            workspaceId,
+          )
+          // The picker hands the chosen directory back to the group field;
+          // spelling it the way the group stores it (Workspace-relative when
+          // possible) keeps the Browse answer itself machine-independent.
+          return {
+            ...listing,
+            relativePath: toWorkspaceRelative(listing.path, context.workspacePath?.(workspaceId)),
+          }
+        })(),
       }),
     }
   },

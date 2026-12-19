@@ -3,9 +3,9 @@
 
   "name": "升级小版本",
 
-  "command": "./scripts/升级小版本.sh",
+  "command": "python3 ./scripts/升级小版本.py",
 
-  "cwd": "/Users/damon/本地code/dsh-workspace-magic",
+  "cwd": "",
 
   "mode": "background",
 
