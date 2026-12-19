@@ -105,6 +105,7 @@
 - **分文件布局与 Git 合并**：工程里的共享配置按记录拆成 `groups/<分组 id>.json`、`executions/<执行 id>.json`，`manifest.json` 只记格式版本；每条记录一个字段一行、字段之间空一行，字段顺序固定，同级顺序写在记录里的数值 `order` 上（并列时按 id 排序）。两个人各自新增分组/执行，改动都在不同文件上，Git 自动合并；同一分组里改不同字段也分别落在不同的合并块。工程不生成 `sessions/`，分组文件不含 `sessionIds`，会话变更不会改写工程文件。
 - **权限**：浏览器通过 `ctx.connection.fetch` 注册的 `/api/workspace-magic` 精确路由读写分组；该路由只对 owner Peer 开放，其他 principal 一律 403。
 - **读取失败不打扰会话列表**：分组读取失败只弹一条 toast，原生侧栏照常工作。
+- **异常终止标记是日志的派生事实**：DSH 强制关闭（或崩溃）时正在回合中的会话，其日志尾部留下一个没有配对 `turn/end` 的 `turn/start`；下一次有人读这份日志（冷读或恢复会话）时，会话包会用「崩溃修复」补写一条 reason 为 `interrupted` 的合成 `turn/end`。宿主半包的 `createInterruptedTracker` 通过可选的 `sessionQuery` 服务读完整原始日志（优先 `observeSession` 租约——它按存储 revision 缓存，轮询未变化的会话不产生额外日志读；否则退回 `readSession`），折出每个会话**最新**的回合边界：只有最新边界是 `interrupted` 的 `turn/end` 才算被标记。点停止按钮的回合以 `aborted/user` 结束、正常完成的回合以 `completed` 结束，都不标记；继续这个会话产生的新回合会立即覆盖旧边界，标记随之消失。浏览器半包把标记随 `sessionActivity` 轮询（每 5 秒）和单会话强制刷新一起取回，渲染在会话行自己的固定单元格里（标题与时间之间，不占用 16px 状态灯位，不参与状态灯优先级）。会话行的右键菜单提供「取消异常终止标签」：点击后浏览器先把确认写入宿主，宿主把它记入本机的 `workspace-magic/interrupted.json`（同样「临时文件 + rename」原子落盘，与分组文档分开，永不进入工程目录），写入成功才撤下标记；确认按会话 id 记录边界 seq，之后同一会话更高 seq 的中断仍会再次标记。无法读日志的部署（无 `sessionQuery`）不显示任何标记，而不是猜测。
 
 ## 已知限制
 

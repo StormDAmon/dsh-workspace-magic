@@ -3988,7 +3988,10 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
      */
     function mergeInterruptedMarks(previous, sessionIds, marks, dismissed) {
       const known = typeof previous === 'object' && previous !== null ? previous : {}
-      const answer = typeof marks === 'object' && marks !== null ? marks : {}
+      // A non-table answer is no answer at all: an older Host or a garbled
+      // response must never clear every mark.
+      if (typeof marks !== 'object' || marks === null) return previous
+      const answer = marks
       const floors = typeof dismissed === 'object' && dismissed !== null ? dismissed : {}
       const next = { ...known }
       let changed = false
@@ -5972,6 +5975,7 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
         ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'workspace-magic: dictionaries')
         const t = ctx.locale.bind(NS)
         const groups = createGroupsSource()
+        const interrupted = createInterruptedSource()
         const dialogStore = createStore(null)
         const noticeStore = createStore(null)
         const noticeQueue = []
@@ -6900,6 +6904,35 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
         }), 'workspace-magic: session group menu')
 
         /**
+         * "Dismiss abnormal-termination mark" on a Session row. The logo only
+         * renders in the topic view (the native row is untouched), so the
+         * dismissal row only appears there too: a menu row without its visible
+         * mark would be unexplainable.
+         */
+        ctx.effect(() => ctx.contextMenus.register({
+          id: 'workspace-magic.interrupted',
+          target: 'session',
+          order: 510,
+          observe: menuSources,
+          resolve: ({ sessionId }) => {
+            if (modeStore.getSnapshot() !== 'topic') return []
+            const seq = interrupted.seqOf(sessionId)
+            if (seq === undefined) return []
+            return [{
+              id: 'dismiss-interrupted',
+              label: t('interrupted.dismiss'),
+              icon: { key: 'workspace-magic.interrupted' },
+              run: () => {
+                attempt(t('interrupted.failed'), async () => {
+                  await interrupted.dismiss(sessionId, seq)
+                  notify(t('interrupted.dismissed'))
+                })
+              },
+            }]
+          },
+        }), 'workspace-magic: session interruption menu')
+
+        /**
          * A group row's own right-click menu (topic view only). Group rows are
          * drawn by this plugin, so they own a dedicated target family; every
          * row here operates on the captured group through the same Host
@@ -7020,6 +7053,7 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
         // matches the shipped Session row's indicators in every theme.
         const PersistOnIcon = () => h(StateDot, { state: 'done', size: 12 })
         const PersistOffIcon = () => h(StateDot, { state: 'idle', size: 12 })
+        const InterruptedMenuIcon = () => h(InterruptedLogo, { size: 12, label: t('topic.row.interrupted') })
         ctx.slots.inject('contextMenu.icon', function* () {
           for (const [key, Icon] of Object.entries({
             'workspace-magic.new-group': IconFolderOpenRegular,
@@ -7032,6 +7066,7 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
             'workspace-magic.manage': IconSettingsOutlineRegular,
             'workspace-magic.persist-on': PersistOnIcon,
             'workspace-magic.persist-off': PersistOffIcon,
+            'workspace-magic.interrupted': InterruptedMenuIcon,
           })) {
             yield ctx.slots.register({ name: 'contextMenu.icon', key }, Icon)
           }
@@ -7214,6 +7249,7 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
                 hostInfo: hostInfoSource,
               },
               groups,
+              interrupted,
               actions,
               notify,
               onFallback: fallbackToWorkspace,

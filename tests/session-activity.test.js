@@ -204,8 +204,8 @@ test('the Host serves sessionActivity without touching the group document', asyn
     const cold = await post({ op: 'sessionActivity', sessionIds: ['live', 'cold'] })
     assert.equal(cold.value.times.cold, NOW - 60_000, 'the primed cold baseline is served on the next query')
     assert.equal(cold.value.pending, false)
-    assert.deepEqual(Object.keys(cold.value).sort(), ['pending', 'times', 'viewTimes'],
-      'the answer carries separated timestamps, never the group document')
+    assert.deepEqual(Object.keys(cold.value).sort(), ['interrupted', 'interruptedPending', 'pending', 'times', 'viewTimes'],
+      'the answer carries separated timestamps and turn marks, never the group document')
     const refreshed = await post({ op: 'sessionActivity', sessionIds: ['cold'], refresh: true })
     assert.equal(refreshed.ok, true)
     assert.equal(refreshed.value.times.cold, NOW - 15_000,
