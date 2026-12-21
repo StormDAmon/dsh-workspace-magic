@@ -85,7 +85,7 @@ function parseExecution(value, telemetry) {
     if (telemetry !== undefined) telemetry.dropped += 1
     return undefined
   }
-  if (mode !== 'terminal' && mode !== 'background') return undefined
+  if (mode !== 'terminal' && mode !== 'background' && mode !== 'silent') return undefined
   if (typeof createdAt !== 'number' || !Number.isFinite(createdAt)) {
     if (telemetry !== undefined) telemetry.dropped += 1
     return undefined

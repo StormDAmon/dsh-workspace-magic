@@ -187,8 +187,10 @@ window.__ModuleLoader__.load({
       'exec.mode': '运行方式',
       'exec.mode.terminal': '前台运行',
       'exec.mode.background': '后台运行',
+      'exec.mode.silent': '静默运行',
       'exec.mode.backgroundHint': '后台运行同样会在页面底部的终端面板里新开一个分页执行指令，但不展开面板；结束时会弹出一条悬浮通知。',
       'exec.mode.foregroundHint': '前台运行会在页面底部的终端面板里新开一个分页执行指令，并展开该面板。',
+      'exec.mode.silentHint': '静默运行直接执行指令，不打开终端面板、不显示任何输出；点运行时弹一条「已运行」的悬浮通知，之后无论成败都不再有提示。',
       'exec.create.title': '新增执行',
       'exec.edit.title': '修改执行',
       'exec.manage.title': '管理执行',
@@ -205,6 +207,7 @@ window.__ModuleLoader__.load({
       'exec.deleted': '已删除执行「{name}」',
       'exec.started': '已在前台运行「{name}」',
       'exec.startedBackground': '已在后台运行「{name}」，分页在终端面板里',
+      'exec.startedSilent': '已运行「{name}」',
       'exec.degraded.notice': '检测到版本错位：磁盘上有 {n} 条执行记录是更新版本插件写入的，本版本无法识别，执行功能已暂时禁用；请升级插件到 {version} 或更高版本后重启。',
       'exec.degraded.marker': '执行（版本错位，已禁用；请升级插件）',
       'exec.degraded.hint': '版本错位：请升级插件到 {version} 或更高版本',
@@ -394,8 +397,10 @@ window.__ModuleLoader__.load({
       'exec.mode': 'Run mode',
       'exec.mode.terminal': 'In the foreground',
       'exec.mode.background': 'In the background',
+      'exec.mode.silent': 'Silent',
       'exec.mode.backgroundHint': 'Background runs also open a tab in the terminal panel at the bottom of the window without expanding it; a toast notifies you when the run finishes.',
       'exec.mode.foregroundHint': 'Foreground runs open a new tab in the terminal panel at the bottom of the window and show it.',
+      'exec.mode.silentHint': 'A silent run executes the command right away without any terminal panel or output; clicking run shows one "started" toast and nothing else, whatever the outcome.',
       'exec.create.title': 'New execution',
       'exec.edit.title': 'Edit execution',
       'exec.manage.title': 'Manage executions',
@@ -412,6 +417,7 @@ window.__ModuleLoader__.load({
       'exec.deleted': 'Execution "{name}" deleted',
       'exec.started': 'Running "{name}" in the foreground',
       'exec.startedBackground': 'Running "{name}" in the background — its tab is in the terminal panel',
+      'exec.startedSilent': 'Ran "{name}"',
       'exec.degraded.notice': 'Version mismatch: {n} execution record(s) on disk were written by a newer plugin release and cannot be read by this build, so executions are disabled. Upgrade the plugin to {version} or later and restart.',
       'exec.degraded.marker': 'Executions (version mismatch, disabled; please upgrade)',
       'exec.degraded.hint': 'Version mismatch: upgrade the plugin to {version} or later',
@@ -3245,7 +3251,13 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
     /* ---------------------------------------------------------- executions */
 
     /** Run modes offered by the execution editor, in display order. */
-    const EXEC_MODES = ['terminal', 'background']
+    const EXEC_MODES = ['terminal', 'background', 'silent']
+
+    /** Label key for one run mode; every stored mode has a string. */
+    const execModeLabel = (mode) => `exec.mode.${mode === 'background' || mode === 'silent' ? mode : 'terminal'}`
+
+    /** Hint key for one run mode, as shown under the editor's select. */
+    const execModeHint = (mode) => `exec.mode.${mode === 'background' || mode === 'silent' ? mode : 'foreground'}Hint`
 
     /**
      * True when a stored cwd uses the Workspace-relative spelling the group
@@ -3286,7 +3298,7 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
         name: execution?.name ?? '',
         command: execution?.command ?? '',
         cwd: execution?.cwd ?? '',
-        mode: execution?.mode === 'background' ? 'background' : 'terminal',
+        mode: execution?.mode === 'background' || execution?.mode === 'silent' ? execution.mode : 'terminal',
       }
     }
 
@@ -3646,9 +3658,9 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
           }, EXEC_MODES.map(mode => h('option', {
             key: mode,
             value: mode,
-          }, t(mode === 'background' ? 'exec.mode.background' : 'exec.mode.terminal')))),
+          }, t(execModeLabel(mode))))),
           h('div', { key: 'hint', className: 'wsm-hint' },
-            t(value.mode === 'background' ? 'exec.mode.backgroundHint' : 'exec.mode.foregroundHint')),
+            t(execModeHint(value.mode))),
         ]),
         directoryBrowser,
         filePickerOpen
@@ -3955,7 +3967,7 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
               h('div', { key: 'name', className: 'wsm-execName' }, execution.name),
               h('div', { key: 'meta', className: 'wsm-execMeta' }, [
                 h('span', { key: 'mode', className: 'wsm-execBadge' },
-                  t(execution.mode === 'background' ? 'exec.mode.background' : 'exec.mode.terminal')),
+                  t(execModeLabel(execution.mode))),
                 execution.groupId === undefined
                   ? null
                   : h('span', { key: 'group', className: 'wsm-execBadge' }, groupPathOf(execution.groupId)),
@@ -6674,6 +6686,33 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
           }
         }
 
+        /**
+         * Run one execution silently. The command starts as a real process on
+         * the Host, but nothing about it reaches the dock or the page: no tab,
+         * no output, no error, no completion notice. One "started" toast is
+         * the entire surface; a failure here is silent by design, except for
+         * the environment-level cases (no terminal service, too many runs)
+         * that mean the command never started at all.
+         */
+        const runSilent = async (execution) => {
+          const root = workspacePath(execution.workspaceId)
+          const storedCwd = execution.cwd.trim()
+          const cwd = storedCwd === ''
+            ? (typeof root === 'string' ? root : '')
+            : (isRelativeCwd(storedCwd) && typeof root === 'string'
+              ? composeWorkspacePath(root, storedCwd)
+              : storedCwd)
+          try {
+            await call('terminal.runSilent', { cwd, command: execution.command })
+            notify(t('exec.startedSilent', { name: execution.name }))
+          } catch (error) {
+            const code = error instanceof Error ? error.code : undefined
+            if (code === 'route-missing' || code === 'terminal-unavailable' || code === 'terminal/unavailable') return
+            if (code === 'terminal/limit') notify(t('terminal.limit'))
+            // Everything else stays quiet too: a silent run reports nothing.
+          }
+        }
+
         /** Pending background runs whose completion still needs a notice. */
         const pendingRuns = new Map()
         ctx.effect(() => () => { pendingRuns.clear() }, 'workspace-magic: background runs')
@@ -6744,7 +6783,8 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
             notify(t('exec.degraded.hint', { version: groups.store.getSnapshot().minReadVersion ?? '' }))
             return
           }
-          void runInTerminalDock(execution, execution.mode === 'background')
+          if (execution.mode === 'silent') void runSilent(execution)
+          else void runInTerminalDock(execution, execution.mode === 'background')
         }
 
         const actions = {

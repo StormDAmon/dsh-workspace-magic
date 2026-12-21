@@ -465,9 +465,9 @@ const OPERATIONS = {
     // An empty cwd means "run in the Workspace (project) root"; it resolves
     // against the Workspace when the execution runs, not when it is saved.
     const cwd = optionalText(payload.cwd, 'cwd', MAX_EXECUTION_CWD_LENGTH).trim()
-    const mode = payload.mode === 'background' ? 'background' : 'terminal'
-    if (payload.mode !== undefined && payload.mode !== 'terminal' && payload.mode !== 'background') {
-      throw new OpError('invalid-argument', 'mode must be "terminal" or "background"')
+    const mode = ['terminal', 'background', 'silent'].includes(payload.mode) ? payload.mode : 'terminal'
+    if (payload.mode !== undefined && payload.mode !== 'terminal' && payload.mode !== 'background' && payload.mode !== 'silent') {
+      throw new OpError('invalid-argument', 'mode must be "terminal", "background" or "silent"')
     }
     return {
       write: (document) => {
@@ -501,9 +501,9 @@ const OPERATIONS = {
     const name = requireText(payload.name, 'name', MAX_EXECUTION_NAME_LENGTH)
     const command = requireText(payload.command, 'command', MAX_EXECUTION_COMMAND_LENGTH)
     const cwd = optionalText(payload.cwd, 'cwd', MAX_EXECUTION_CWD_LENGTH).trim()
-    const mode = payload.mode === 'background' ? 'background' : 'terminal'
-    if (payload.mode !== undefined && payload.mode !== 'terminal' && payload.mode !== 'background') {
-      throw new OpError('invalid-argument', 'mode must be "terminal" or "background"')
+    const mode = ['terminal', 'background', 'silent'].includes(payload.mode) ? payload.mode : 'terminal'
+    if (payload.mode !== undefined && payload.mode !== 'terminal' && payload.mode !== 'background' && payload.mode !== 'silent') {
+      throw new OpError('invalid-argument', 'mode must be "terminal", "background" or "silent"')
     }
     return {
       write: (document) => {
@@ -1171,6 +1171,7 @@ async function serveTerminal(body, context) {
   const methods = {
     list: () => manager.list(),
     create: () => manager.create(body),
+    runSilent: () => manager.runSilent(body),
     read: () => manager.read(body),
     write: () => manager.write(body),
     resize: () => manager.resize(body),

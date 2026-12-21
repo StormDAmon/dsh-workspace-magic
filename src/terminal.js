@@ -146,6 +146,8 @@ async function resolveShell(subprocess) {
 export function createTerminalManager(subprocess, logger) {
   /** Live terminals in insertion order. */
   const terminals = new Map()
+  /** Silent runs: real processes with no tab, no buffered output, no reports. */
+  const silent = new Map()
   let disposed = false
 
   /** Public facts about one terminal; never includes buffered output. */
@@ -312,6 +314,55 @@ export function createTerminalManager(subprocess, logger) {
   }
 
   /**
+   * Run one command silently. The process is as real as any tab's PTY, but
+   * nothing about it reaches the dock: it is never listed, its output is not
+   * buffered, and its exit — clean or not — is not reported anywhere. The run
+   * only exists so the Host's dispose can take it down with everything else.
+   * @param {{cwd?: string, command?: string}} payload
+   * @returns {Promise<{id: string}>} an opaque id, for symmetry only.
+   */
+  const runSilent = async (payload = {}) => {
+    if (disposed) throw new TerminalError('terminal/unavailable', 'the terminal service has shut down')
+    if (typeof subprocess?.spawnTerminal !== 'function') {
+      throw new TerminalError('terminal/unavailable', 'this Host cannot allocate terminal processes')
+    }
+    if (terminals.size + silent.size >= MAX_TERMINALS) {
+      throw new TerminalError('terminal/limit', `at most ${MAX_TERMINALS} terminals can be open at once`)
+    }
+    const cwd = optionalString(payload.cwd, MAX_CWD_LENGTH).trim() || homedir()
+    const command = optionalString(payload.command, MAX_COMMAND_LENGTH)
+    const shell = await resolveShell(subprocess)
+    let handle
+    try {
+      handle = await subprocess.spawnTerminal({
+        argv: [shell.path, ...shell.args],
+        cwd,
+        cols: DEFAULT_COLS,
+        rows: DEFAULT_ROWS,
+        terminalType: 'xterm-256color',
+        graceMs: TERMINATE_GRACE_MS,
+      })
+    } catch (error) {
+      throw new TerminalError('terminal/start-failed', error instanceof Error ? error.message : String(error))
+    }
+    const id = randomUUID()
+    silent.set(id, handle)
+    // Nothing is read, kept, or announced: the output listener is never
+    // attached, and a failed or nonzero exit settles the map entry alone.
+    void handle.done.finally(() => { silent.delete(id) }).catch(() => {})
+    if (command !== '') {
+      try {
+        await handle.write(commandInput(command))
+      } catch (error) {
+        silent.delete(id)
+        try { await handle.terminate() } catch { /* the process is already gone */ }
+        throw new TerminalError('terminal/start-failed', error instanceof Error ? error.message : String(error))
+      }
+    }
+    return { id }
+  }
+
+  /**
    * Read everything after `cursor`.
    * @param {{id: string, cursor?: number}} payload
    * @returns {{terminal: object, output: string, cursor: number, truncated: boolean}}
@@ -405,9 +456,11 @@ export function createTerminalManager(subprocess, logger) {
   /** List every terminal still tracked by the manager. */
   const list = () => [...terminals.values()].map(info)
 
-  /** Terminate every terminal; the Host is going away or the route is withdrawing. */
+  /** Terminate every terminal and silent run; the Host is going away. */
   const dispose = async () => {
     disposed = true
+    const silentHandles = [...silent.values()]
+    silent.clear()
     const entries = [...terminals.values()]
     terminals.clear()
     for (const term of entries) {
@@ -415,7 +468,8 @@ export function createTerminalManager(subprocess, logger) {
       endOutput(term)
     }
     await Promise.allSettled(entries.map(term => Promise.resolve().then(() => term.handle?.terminate())))
+    await Promise.allSettled(silentHandles.map(handle => Promise.resolve().then(() => handle?.terminate())))
   }
 
-  return { create, read, write, resize, close, list, dispose }
+  return { create, runSilent, read, write, resize, close, list, dispose }
 }
