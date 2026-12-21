@@ -29,6 +29,23 @@ test('an unread execution error is yellow', () => {
   assert.deepEqual(statusOf(indicator), { state: 'warning', label: 'topic.status.failed' })
 })
 
+test('a Session awaiting the user\'s decision is yellow', () => {
+  const indicator = topicSessionIndicator({ pending: true })
+  assert.equal(indicator, 'pending')
+  assert.deepEqual(statusOf(indicator), { state: 'warning', label: 'topic.status.pending' })
+})
+
+test('pending outranks every attention state except critical', () => {
+  for (const [row, expected] of [
+    [{ running: true, pending: true }, 'pending'],
+    [{ unread: true, pending: true }, 'pending'],
+    [{ unread: true, failed: true, pending: true }, 'pending'],
+    [{ unread: true, failed: true, pending: true, critical: true }, 'critical'],
+  ]) {
+    assert.equal(topicSessionIndicator(row), expected)
+  }
+})
+
 test('a critical Session is red and outranks ordinary unread and error states', () => {
   const indicator = topicSessionIndicator({ unread: true, failed: true, critical: true })
   assert.equal(indicator, 'critical')
@@ -52,12 +69,12 @@ test('attention states outrank running', () => {
   }
 })
 
-test('read idle Sessions have no light, including pending and legacy failed flags', () => {
+test('read idle Sessions have no light, including legacy failed flags', () => {
   for (const row of [
     {},
     { unread: false, failed: false },
     { running: false },
-    { pending: true },
+    { pending: false },
     { unread: false, failed: true },
   ]) {
     assert.equal(topicSessionIndicator(row), null)
@@ -67,15 +84,13 @@ test('read idle Sessions have no light, including pending and legacy failed flag
 
 test('the row and the folded-group projection share the same reading-state selector', () => {
   assert.match(client, /const status = topicSessionStatus\(topicSessionIndicator\(row\), t\)/)
-  assert.match(client, /indicators\.set\(sessionId, topicSessionIndicator\(\{[\s\S]*?unread: status\?\.completionUnread === true,[\s\S]*?failed: status\?\.completionFailed === true,[\s\S]*?critical: byId\[sessionId\]\?\.formatStatus === 'migration-required'/)
-  assert.match(client, /critical: summary\.formatStatus === 'migration-required'/,
-    'only the Host\'s explicit migration-required fact is classified as critical')
-  assert.doesNotMatch(client, /row\.pending/,
-    'pending never produces a row light')
+  assert.match(client, /indicators\.set\(sessionId, topicSessionIndicator\(\{[\s\S]*?unread: status\?\.completionUnread === true,[\s\S]*?failed: status\?\.completionFailed === true,[\s\S]*?critical: byId\[sessionId\]\?\.formatStatus === 'migration-required',[\s\S]*?pending: status\?\.pendingInteraction !== undefined,[\s\S]*?running: \(status\?\.running \?\? byId\[sessionId\]\?\.running\) === true/)
+  assert.match(client, /critical: summary\.formatStatus === 'migration-required',[\s\S]*?pending: status\?\.pendingInteraction !== undefined,[\s\S]*?running: \(status\?\.running \?\? summary\?\.running\) === true/,
+    'the row passes its pending interaction to the same selector')
 })
 
 test('Session and group lights use accessible bilingual status labels', () => {
-  for (const key of ['status.unread', 'status.failed', 'status.critical', 'status.running']) {
+  for (const key of ['status.unread', 'status.failed', 'status.pending', 'status.critical', 'status.running']) {
     assert.equal((client.match(new RegExp(`'topic\\.${key}': '`, 'g')) ?? []).length, 2)
   }
   assert.match(client, /h\(StateDot, \{ key: 'dot', state: status\.state \}\)/)

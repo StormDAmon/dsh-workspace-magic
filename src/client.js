@@ -300,7 +300,13 @@ window.__ModuleLoader__.load({
       'notice.forkedIn': '分叉的会话已加入「{name}」',
       'notice.edited': '已保存「{name}」的修改',
       'notice.deleted': '已删除分组「{name}」',
+      'notice.undone': '已撤销',
+      'notice.undoFailed': '撤销失败',
       'edit.title': '修改分组',
+      'move.title': '移动分组',
+      'move.confirm': '移动',
+      'move.into': '确定把分组「{name}」移动到「{target}」的位置吗？',
+      'move.toTop': '确定把分组「{name}」移动到工作区分组的顶层吗？',
       'prompt.label': '分组提示词',
       'delete.title': '删除分组',
       'delete.description': '只删除这个分组，组里的会话变成未分组，子分组上移一层；会话本身和工作区目录都不会被删除。',
@@ -315,6 +321,7 @@ window.__ModuleLoader__.load({
       'topic.groupFailed': '已折叠，内有报错',
       'topic.groupCritical': '已折叠，内有严重异常',
       'topic.groupRunning': '已折叠，内有运行中的会话',
+      'topic.groupPending': '已折叠，内有等待确认的会话',
       'topic.workspaceGit': '此工作区是 Git 仓库',
       'topic.workspaceGitDirty': '此工作区是 Git 仓库，有未提交的改动',
       'topic.workspaceGitUnpushed': '此工作区是 Git 仓库，有未推送的提交',
@@ -323,6 +330,7 @@ window.__ModuleLoader__.load({
       'topic.status.unread': '未读',
       'topic.status.failed': '报错',
       'topic.status.critical': '严重异常',
+      'topic.status.pending': '等待确认',
       'topic.row.interrupted': '异常终止',
       'topic.row.interruptedHint': '这个会话的上一个回合被异常关闭打断，工具调用的结果可能未知；打开会话即可继续。',
       'interrupted.dismiss': '取消异常终止标签',
@@ -510,7 +518,13 @@ window.__ModuleLoader__.load({
       'notice.forkedIn': 'Forked session joined "{name}"',
       'notice.edited': 'Changes saved for "{name}"',
       'notice.deleted': 'Group "{name}" deleted',
+      'notice.undone': 'Undone',
+      'notice.undoFailed': 'Could not undo',
       'edit.title': 'Edit group',
+      'move.title': 'Move group',
+      'move.confirm': 'Move',
+      'move.into': 'Move group "{name}" to "{target}"?',
+      'move.toTop': 'Move group "{name}" to the top level of its workspace?',
       'prompt.label': 'Group prompt',
       'delete.title': 'Delete group',
       'delete.description': 'Only the group is removed; its sessions become ungrouped and its subgroups move up one level. The sessions themselves and the Workspace directory stay as they are.',
@@ -525,6 +539,7 @@ window.__ModuleLoader__.load({
       'topic.groupFailed': 'Folded with an error inside',
       'topic.groupCritical': 'Folded with a critical error inside',
       'topic.groupRunning': 'Folded with a running Session inside',
+      'topic.groupPending': 'Folded with a Session awaiting your confirmation inside',
       'topic.workspaceGit': 'This workspace is a Git repository',
       'topic.workspaceGitDirty': 'This workspace is a Git repository with uncommitted changes',
       'topic.workspaceGitUnpushed': 'This workspace is a Git repository with unpushed commits',
@@ -533,6 +548,7 @@ window.__ModuleLoader__.load({
       'topic.status.unread': 'Unread',
       'topic.status.failed': 'Error',
       'topic.status.critical': 'Critical error',
+      'topic.status.pending': 'Waiting for you',
       'topic.row.interrupted': 'Abnormally terminated',
       'topic.row.interruptedHint': 'The last turn of this session was cut off by an abnormal shutdown, so tool results may be unknown; open the session to continue.',
       'interrupted.dismiss': 'Dismiss abnormal-termination mark',
@@ -769,6 +785,7 @@ window.__ModuleLoader__.load({
 .wsm-topicGroupBadge{position:absolute;top:-3px;right:-3px;width:8px;height:8px;border-radius:50%;box-shadow:0 0 0 1.5px var(--dsw-alias-bg-base);pointer-events:none}
 .wsm-topicGroupBadge[data-state='unread']{background:var(--dsw-alias-state-success-primary)}
 .wsm-topicGroupBadge[data-state='failed']{background:var(--dsw-alias-state-warn-primary)}
+.wsm-topicGroupBadge[data-state='pending']{background:var(--dsw-alias-state-warn-primary)}
 .wsm-topicGroupBadge[data-state='critical']{background:var(--dsw-alias-state-error-primary)}
 /* A running folded group has a single quiet arc, without the filled badge's
    pale halo or a second, stationary track competing with its motion. The
@@ -3076,6 +3093,22 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
       }, [nonce])
 
       if (request === null || request === undefined) return null
+      /** Shared dialog footer: a cancel button and the action's own button. */
+      const footer = (label, onClick, disabled = false, extraClass, focusCancel = false, variant = 'primary') => [
+        h(Button, {
+          key: 'cancel',
+          variant: 'outline',
+          ...(focusCancel ? { 'data-modal-autofocus': '' } : {}),
+          onClick: actions.closeDialog,
+        }, t('cancel')),
+        h(Button, {
+          key: 'ok',
+          variant,
+          className: extraClass,
+          disabled,
+          onClick,
+        }, label),
+      ]
       if (request.kind === 'prompt.view') {
         return h(PromptViewerDialog, { request, useGroups, actions, t })
       }
@@ -3085,6 +3118,31 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
       if (request.kind === 'execution.create' || request.kind === 'execution.edit'
         || request.kind === 'execution.delete') {
         return h(ExecutionEditorDialog, { request, useGroups, actions, t, browse, renderFactorySlot })
+      }
+      if (request.kind === 'move') {
+        const dragged = groupsState.groups.find(entry => entry.id === request.groupId)
+        if (dragged === undefined) return null
+        const target = request.targetGroupId === undefined
+          ? undefined
+          : groupsState.groups.find(entry => entry.id === request.targetGroupId)
+        const confirm = () => {
+          void actions.moveGroup(dragged.id, request.placement)
+          actions.closeDialog()
+        }
+        return h(Modal, {
+          open: true,
+          title: t('move.title'),
+          closeLabel: t('close'),
+          onClose: actions.closeDialog,
+          className: 'wsm-dialog',
+          contentClassName: 'wsm-dialogContent',
+          footer: footer(t('move.confirm'), confirm, false, undefined, true),
+        }, h('div', { className: 'wsm-form' }, [
+          h('div', { key: 'text', className: 'wsm-confirmName' },
+            target === undefined
+              ? t('move.toTop', { name: dragged.name })
+              : t('move.into', { name: dragged.name, target: target.name })),
+        ]))
       }
       if (request.kind !== 'create' && request.kind !== 'edit'
         && request.kind !== 'delete') return null
@@ -3116,22 +3174,6 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
           ? h('div', { key: 'invalid', className: 'wsm-fieldError', role: 'alert' }, t('error.duplicate'))
           : null,
       ].filter(Boolean)
-
-      const footer = (label, onClick, disabled = false, extraClass, focusCancel = false, variant = 'primary') => [
-        h(Button, {
-          key: 'cancel',
-          variant: 'outline',
-          ...(focusCancel ? { 'data-modal-autofocus': '' } : {}),
-          onClick: actions.closeDialog,
-        }, t('cancel')),
-        h(Button, {
-          key: 'ok',
-          variant,
-          className: extraClass,
-          disabled,
-          onClick,
-        }, label),
-      ]
 
       if (request.kind === 'delete') {
         return h(Modal, {
@@ -4220,18 +4262,21 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
       })))
     }
 
-    const TOPIC_INDICATOR_PRIORITY = { running: 1, unread: 2, failed: 3, critical: 4 }
+    const TOPIC_INDICATOR_PRIORITY = { running: 1, unread: 2, failed: 3, pending: 4, critical: 5 }
 
     /**
      * A Session's sole status light. Attention states win: a critical
-     * migration-required format is red, an unread execution error is yellow,
-     * and an unread completion is green. A running Session with no attention
-     * state shows the spinning "ongoing" glyph so the user can see at a
-     * glance which rows are still working. Read, idle Sessions show nothing.
-     * @returns {'critical'|'failed'|'unread'|'running'|null}
+     * migration-required format is red; a Session awaiting the user's
+     * decision and an unread execution error are yellow, with the decision
+     * outranking every other attention state except critical. An unread
+     * completion is green. A running Session with no attention state shows
+     * the spinning "ongoing" glyph so the user can see at a glance which rows
+     * are still working. Read, idle Sessions show nothing.
+     * @returns {'critical'|'failed'|'pending'|'unread'|'running'|null}
      */
     function topicSessionIndicator(row) {
       if (row.critical) return 'critical'
+      if (row.pending) return 'pending'
       if (row.unread && row.failed) return 'failed'
       if (row.unread) return 'unread'
       if (row.running) return 'running'
@@ -4253,6 +4298,7 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
     function topicSessionStatus(indicator, t) {
       if (indicator === 'critical') return { state: 'error', label: t('topic.status.critical') }
       if (indicator === 'failed') return { state: 'warning', label: t('topic.status.failed') }
+      if (indicator === 'pending') return { state: 'warning', label: t('topic.status.pending') }
       if (indicator === 'unread') return { state: 'done', label: t('topic.status.unread') }
       if (indicator === 'running') return { state: 'ongoing', label: t('topic.status.running') }
       return null
@@ -4352,6 +4398,47 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
       if (ratio < 0.25) return 'before'
       if (ratio > 0.75) return 'after'
       return 'inside'
+    }
+
+    /**
+     * Whether one keyboard event is the platform's undo chord: ⌘Z on macOS and
+     * Ctrl+Z elsewhere. Nothing else (Shift/Alt, a second modifier, repeats or
+     * an event someone already handled) counts, so the handler can sit in the
+     * capture phase without stealing unrelated shortcuts.
+     * @param {object} event - keydown event.
+     * @param {string|undefined} platform - Host `process.platform`, or a browser platform string.
+     * @returns {boolean} true for the undo chord only.
+     */
+    function isUndoShortcut(event, platform) {
+      if (event === null || typeof event !== 'object') return false
+      if (event.defaultPrevented || event.isComposing || event.repeat) return false
+      if (event.altKey || event.shiftKey) return false
+      if (event.metaKey === event.ctrlKey) return false
+      const mac = platform === 'darwin' || /Mac|iPhone|iPad|iPod/i.test(platform ?? '')
+      if (mac ? !event.metaKey : !event.ctrlKey) return false
+      const key = typeof event.key === 'string' ? event.key.toLowerCase() : ''
+      return key === 'z' || event.code === 'KeyZ'
+    }
+
+    /**
+     * Whether an event target belongs to a text field or a native modal that
+     * owns its own undo: inputs, textareas, contenteditable regions, the
+     * terminal screen and dialogs. The global drag undo must leave those
+     * alone so typing and terminal programs keep their own ⌘Z / Ctrl+Z.
+     * @param {object|undefined} target - keydown event target.
+     * @returns {boolean} true when the target handles undo itself.
+     */
+    function isUndoOwnedByTarget(target) {
+      if (target === null || target === undefined || typeof target !== 'object') return false
+      const tag = typeof target.tagName === 'string' ? target.tagName.toUpperCase() : ''
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true
+      if (target.isContentEditable === true) return true
+      if (typeof target.closest === 'function') {
+        if (target.closest('.xterm') !== null) return true
+        if (target.closest('[role="dialog"][aria-modal="true"]') !== null) return true
+        if (target.closest('[contenteditable="true"]') !== null) return true
+      }
+      return false
     }
 
     /**
@@ -5290,13 +5377,18 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
         if (dragged === undefined || dragged.workspaceId !== target.workspaceId) return
         if (position === 'inside') {
           if (dragged.parentId === target.id) return
-          actions.moveGroup(dragged.id, { parentId: target.id })
+          // Moving a group is disruptive enough to deserve a second look;
+          // queue the placement and confirm before applying it.
+          actions.openDialog({ kind: 'move', groupId: dragged.id, placement: { parentId: target.id }, targetGroupId: target.id })
           if (target.expanded === false) actions.setGroupExpanded(target.id, true)
           return
         }
-        actions.moveGroup(dragged.id, {
-          parentId: target.parentId,
-          ...(position === 'before' ? { beforeId: target.id } : { afterId: target.id }),
+        actions.openDialog({
+          kind: 'move', groupId: dragged.id, targetGroupId: target.id,
+          placement: {
+            parentId: target.parentId,
+            ...(position === 'before' ? { beforeId: target.id } : { afterId: target.id }),
+          },
         })
       }
       /** Dropping a group onto a Workspace header moves it to the Workspace's top level. */
@@ -5306,7 +5398,7 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
         const dragged = groupsState.groups.find(group => group.id === draggedId)
         if (dragged === undefined || dragged.workspaceId !== workspace.workspaceId) return
         if (dragged.parentId === undefined) return
-        actions.moveGroup(dragged.id, { parentId: undefined })
+        actions.openDialog({ kind: 'move', groupId: dragged.id, placement: { parentId: undefined } })
       }
       /**
        * Move one Session into a group (or back to its Workspace's ungrouped area)
@@ -5793,6 +5885,7 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
             unread: status?.completionUnread === true,
             failed: status?.completionFailed === true,
             critical: byId[sessionId]?.formatStatus === 'migration-required',
+            pending: status?.pendingInteraction !== undefined,
             running: (status?.running ?? byId[sessionId]?.running) === true,
           }))
         }
@@ -6014,6 +6107,7 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
           unread: status?.completionUnread === true,
           failed: status?.completionFailed === true,
           critical: summary.formatStatus === 'migration-required',
+          pending: status?.pendingInteraction !== undefined,
           running: (status?.running ?? summary?.running) === true,
           archived: archivedSet.has(sessionId),
           pinned: pinnedSet.has(sessionId),
@@ -6259,7 +6353,6 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
         ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'workspace-magic: dictionaries')
         const t = ctx.locale.bind(NS)
         const groups = createGroupsSource()
-
         // Abnormal-termination marks live in their own store: the topic view
         // subscribes to it and the Host answers feed it. Without this instance
         // injected into the topic slot, `interrupted.store` is undefined and
@@ -6286,6 +6379,89 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
         const closePromptDialog = (sessionId) => {
           const current = dialogStore.getSnapshot()
           if (current?.kind === 'prompt.view' && current.sessionId === sessionId) closeDialog()
+        }
+        /**
+         * The undo history of drag gestures that changed group placement or
+         * Session membership. Each entry records only the one group or one
+         * Session the gesture moved, in the shape its Host operation needs to
+         * put it back atomically. Entries are pushed after the write succeeds,
+         * so a rejected drop never consumes an undo step.
+         */
+        const undoStack = []
+        const UNDO_LIMIT = 50
+        let undoInFlight = false
+        const pushUndo = (entry) => {
+          undoStack.push(entry)
+          if (undoStack.length > UNDO_LIMIT) undoStack.shift()
+        }
+        /** Placement of one group before a drag: parent and its nearest sibling. */
+        const groupUndoSnapshot = (groupId) => {
+          const state = groups.store.getSnapshot()
+          const group = (state.groups ?? []).find(entry => entry.id === groupId)
+          if (group === undefined) return undefined
+          const parentId = group.parentId
+          const siblings = (state.groups ?? []).filter(entry => entry.id !== group.id
+            && entry.workspaceId === group.workspaceId
+            && (entry.parentId ?? undefined) === (parentId ?? undefined))
+          // Document order is the sibling order every render follows, so the
+          // neighbours are the entries directly before and after this group.
+          const index = (state.groups ?? []).findIndex(entry => entry.id === groupId)
+          let beforeId
+          let afterId
+          for (let cursor = index - 1; cursor >= 0; cursor -= 1) {
+            const entry = state.groups[cursor]
+            if (siblings.includes(entry)) { beforeId = entry.id; break }
+          }
+          for (let cursor = index + 1; cursor < state.groups.length; cursor += 1) {
+            const entry = state.groups[cursor]
+            if (siblings.includes(entry)) { afterId = entry.id; break }
+          }
+          return {
+            id: group.id,
+            parentId,
+            ...(afterId !== undefined ? { afterId } : (beforeId !== undefined ? { beforeId } : {})),
+          }
+        }
+        /** Placement of one Session before a drag: owning group and its row index. */
+        const sessionUndoSnapshot = (sessionId) => {
+          const owner = (groups.store.getSnapshot().groups ?? [])
+            .find(entry => entry.sessionIds.includes(sessionId))
+          if (owner === undefined) return { sessionId, groupId: undefined, index: undefined }
+          return {
+            sessionId,
+            groupId: owner.id,
+            index: owner.sessionIds.indexOf(sessionId),
+          }
+        }
+        /** Run the next undo. Returns true when the entry applied. */
+        const undoLast = async () => {
+          const entry = undoStack.pop()
+          if (entry === undefined) return false
+          if (undoInFlight) {
+            undoStack.push(entry)
+            return false
+          }
+          undoInFlight = true
+          try {
+            if (entry.kind === 'group') {
+              const { kind: _kind, ...payload } = entry
+              await mutate('restoreGroupPlacement', payload)
+            } else if (entry.kind === 'session') {
+              const { kind: _kind, ...payload } = entry
+              await mutate('restoreSessionPlacement', payload)
+            } else {
+              return false
+            }
+            notify(t('notice.undone'))
+            return true
+          } catch (error) {
+            undoStack.push(entry)
+            const message = error instanceof Error ? error.message : String(error)
+            notify(`${t('notice.undoFailed')} — ${message}`)
+            return false
+          } finally {
+            undoInFlight = false
+          }
         }
 
         /*
@@ -6435,6 +6611,9 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
         groups.load()
         ctx.on('connection/reset', () => {
           closeDialog()
+          // History captured before the reset can no longer match what the
+          // other machine holds, so an undo would guess instead of restore.
+          undoStack.length = 0
           groups.load()
           if (terminal.store.getSnapshot().open) terminal.open()
         })
@@ -6850,11 +7029,15 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
           }),
           /** Drag-and-drop reorders or re-nests a group; the Host validates the move. */
           moveGroup: (id, placement) => attempt(t('error.save'), async () => {
+            const before = groupUndoSnapshot(id)
             await mutate('moveGroup', { id, ...placement })
+            if (before !== undefined) pushUndo({ kind: 'group', ...before })
           }),
           /** Drag-and-drop takes a Session from its current group into another. */
           moveSessionToGroup: (group, sessionId) => attempt(t('error.save'), async () => {
+            const before = sessionUndoSnapshot(sessionId)
             await mutate('addSession', { id: group.id, sessionId })
+            pushUndo({ kind: 'session', ...before })
             notify(t('notice.moved', { name: group.name }))
           }),
           /** Dropping a Session onto its Workspace header makes it ungrouped. */
@@ -6862,7 +7045,9 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
             const state = groups.store.getSnapshot()
             const owner = state.groups.find(group => group.sessionIds.includes(sessionId))
             if (owner === undefined) return
+            const before = sessionUndoSnapshot(sessionId)
             await mutate('removeSession', { id: owner.id, sessionId })
+            pushUndo({ kind: 'session', ...before })
             notify(t('notice.ungrouped'))
           }),
           createExecution: (payload) => attempt(t('exec.error'), async () => {
@@ -6954,6 +7139,24 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
             // Storage can be unavailable; the order still applies for this page load.
           }
         }
+        // ⌘Z on macOS and Ctrl+Z elsewhere reverse the newest drag gesture.
+        // Capture phase so the page's own handlers cannot swallow it first;
+        // text fields, the terminal screen and native modal dialogs keep
+        // their own undo, and the chord is only consumed while history exists.
+        ctx.effect(() => {
+          const platform = () => groups.store.getSnapshot().platform
+            ?? (typeof navigator === 'object' ? navigator?.platform ?? navigator?.userAgent : undefined)
+          const onKeyDown = (event) => {
+            if (!isUndoShortcut(event, platform())) return
+            if (isUndoOwnedByTarget(event.target)) return
+            if (undoStack.length === 0 || undoInFlight) return
+            event.preventDefault()
+            event.stopPropagation()
+            void undoLast()
+          }
+          window.addEventListener('keydown', onKeyDown, true)
+          return () => { window.removeEventListener('keydown', onKeyDown, true) }
+        }, 'workspace-magic: undo drag shortcut')
         /**
          * The shipped browser owns its own grouping store; switching only the
          * plugin mode would reveal whatever grouping it had before. Its
@@ -7233,7 +7436,9 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
                 icon: { key: 'workspace-magic.remove-session' },
                 run: () => {
                   attempt(t('error.save'), async () => {
+                    const before = sessionUndoSnapshot(sessionId)
                     await mutate('removeSession', { id: current.id, sessionId })
+                    pushUndo({ kind: 'session', ...before })
                     notify(t('notice.removed', { name: current.name }))
                   })
                 },

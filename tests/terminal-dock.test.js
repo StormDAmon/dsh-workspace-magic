@@ -1161,7 +1161,11 @@ test('the whole browser module applies and registers both terminal surfaces with
   })
   const response = (value) => ({ status: 200, ok: true, json: async () => ({ ok: true, value }) })
   vm.runInNewContext(client, {
-    window: { __ModuleLoader__: { load(value) { entry = value } } },
+    window: {
+      __ModuleLoader__: { load(value) { entry = value } },
+      addEventListener() {},
+      removeEventListener() {},
+    },
     document,
     localStorage: { getItem: () => null, setItem: stub },
     fetch: async (_input, init) => {

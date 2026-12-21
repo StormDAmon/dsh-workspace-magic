@@ -720,6 +720,138 @@ const OPERATIONS = {
       },
     }
   },
+
+  /**
+   * Put one Session back where it sat before a drag changed its membership:
+   * remove it from whichever group holds it now, then insert it into its old
+   * group at its old index (undefined means it was ungrouped). Only this
+   * Session is touched, so later edits to other members survive the undo.
+   * The old group and index are captured by the browser before the gesture;
+   * a missing old group is reported so the browser can say the undo is stale.
+   */
+  restoreSessionPlacement(payload) {
+    const sessionId = requireText(payload.sessionId, 'sessionId', 200)
+    const groupId = payload.groupId === undefined || payload.groupId === null || payload.groupId === ''
+      ? undefined
+      : requireText(payload.groupId, 'groupId', 200)
+    const requestedIndex = payload.index
+    if (requestedIndex !== undefined && requestedIndex !== null
+      && (!Number.isSafeInteger(requestedIndex) || requestedIndex < 0)) {
+      throw new OpError('invalid-argument', 'index must be a non-negative integer')
+    }
+    return {
+      write: (document) => {
+        const target = groupId === undefined ? undefined : findGroup(document, groupId)
+        if (target !== undefined && !target.sessionIds.includes(sessionId)
+          && target.sessionIds.length >= MAX_GROUP_SESSIONS) {
+          throw new OpError('too-many-sessions', `a group lists at most ${MAX_GROUP_SESSIONS} sessions`)
+        }
+        return {
+          ...document,
+          groups: document.groups.map((entry) => {
+            const without = entry.sessionIds.filter(id => id !== sessionId)
+            if (target === undefined || entry.id !== target.id) {
+              return without.length === entry.sessionIds.length ? entry : { ...entry, sessionIds: without }
+            }
+            const at = requestedIndex === undefined || requestedIndex === null
+              ? 0
+              : Math.min(requestedIndex, without.length)
+            return {
+              ...entry,
+              sessionIds: [...without.slice(0, at), sessionId, ...without.slice(at)],
+            }
+          }),
+        }
+      },
+    }
+  },
+
+  /**
+   * Put a group back to an earlier placement: its previous parent, and its
+   * previous position relative to its then-parent's neighbours. The browser
+   * captures `parentId` and the next sibling (or previous sibling) before the
+   * gesture. Unlike replaying a `moveGroup` placement, this works even when
+   * the parent it left was the group's own descendant during the gesture:
+   * placing under that parent again would be a cycle now, so the restore is
+   * built from the recorded tree position directly. A group or anchor that
+   * vanished since the gesture falls back to the end of its recorded parent,
+   * and a placement that would now be illegal (the recorded parent has since
+   * moved into the group's own subtree, or the restore would exceed the depth
+   * cap) falls back one level up until the top level, so the undo never
+   * corrupts the tree.
+   */
+  restoreGroupPlacement(payload) {
+    const id = requireText(payload.id, 'id', 200)
+    const parentId = payload.parentId === undefined || payload.parentId === null || payload.parentId === ''
+      ? undefined
+      : requireText(payload.parentId, 'parentId', 200)
+    const beforeId = typeof payload.beforeId === 'string' && payload.beforeId !== '' ? payload.beforeId : undefined
+    const afterId = typeof payload.afterId === 'string' && payload.afterId !== '' ? payload.afterId : undefined
+    if (beforeId !== undefined && afterId !== undefined) {
+      throw new OpError('invalid-argument', 'beforeId and afterId cannot both be set')
+    }
+    return {
+      write: (document) => {
+        const group = findGroup(document, id)
+        // Walk the recorded parent chain down to the first usable level. A
+        // missing parent, a parent in another Workspace, a parent that would
+        // make the group its own ancestor, or one that would exceed the depth
+        // cap climbs one level up (towards the top level) instead of writing
+        // a record the renderers cannot show.
+        let usableParentId
+        let cursorParentId = parentId
+        while (cursorParentId !== undefined) {
+          const candidate = document.groups.find(entry => entry.id === cursorParentId)
+          if (candidate === undefined || candidate.workspaceId !== group.workspaceId) break
+          // The recorded parent must not be the group itself or sit inside
+          // the group's subtree — that would vanish the subtree from every
+          // tree render.
+          let cycles = false
+          const seen = new Set([group.id])
+          let ancestor = candidate
+          while (ancestor !== undefined) {
+            if (seen.has(ancestor.id)) { cycles = true; break }
+            seen.add(ancestor.id)
+            ancestor = document.groups.find(entry => entry.id === ancestor.parentId)
+          }
+          if (cycles) break
+          if (levelOf(document, candidate) + subtreeHeight(document, group) > MAX_GROUP_DEPTH) break
+          usableParentId = candidate.id
+          // Climb: if this level is unusable, try the recorded parent's own
+          // parent rather than giving up on the undo entirely.
+          cursorParentId = candidate.parentId
+        }
+        const rest = document.groups.filter(entry => entry.id !== group.id)
+        const anchorId = beforeId ?? afterId
+        const anchor = anchorId === undefined
+          ? undefined
+          : rest.find(entry => entry.id === anchorId)
+        const usableAnchor = anchor !== undefined
+          && anchor.workspaceId === group.workspaceId
+          && (anchor.parentId ?? undefined) === usableParentId
+          ? anchor
+          : undefined
+        const moved = { ...group, parentId: usableParentId }
+        let at
+        if (usableAnchor !== undefined) {
+          const anchorIndex = rest.findIndex(entry => entry.id === usableAnchor.id)
+          at = beforeId !== undefined ? anchorIndex : anchorIndex + 1
+        } else {
+          let last = -1
+          for (let index = 0; index < rest.length; index += 1) {
+            const entry = rest[index]
+            if (entry.workspaceId === group.workspaceId
+              && (entry.parentId ?? undefined) === usableParentId) last = index
+          }
+          at = last === -1 ? rest.length : last + 1
+        }
+        return {
+          ...document,
+          groups: [...rest.slice(0, at), moved, ...rest.slice(at)],
+        }
+      },
+    }
+  },
 }
 
 /**
