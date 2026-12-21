@@ -721,16 +721,20 @@ window.__ModuleLoader__.load({
 /* Git mark: a Workspace whose folder roots a Git repository carries a
    standard 16px branch logo at the row's far right. It is a normal flex
    item in the trailing slot, not a corner satellite: it sits after the
-   action strip and is the last thing in the row. Its color is the state:
-   blue while the repository is clean, yellow while anything is uncommitted
-   or unpushed (the data-git-warn attribute), so one glance separates a
-   healthy repo from work that still needs a commit or a push. On hover the
-   action strip takes over the trailing space and the logo hides; leaving
-   the row brings it back. Pointer events stay off so the badge never
-   intercepts a click aimed at the row. */
+   action strip and is the last thing in the row. Yellow while anything is
+   uncommitted or unpushed (the data-git-warn attribute) always—the warning
+   color never dims. A clean repository draws blue only while its Workspace
+   row is the current one ('data-current', the same activation the folder
+   glyph follows); when the row is out of focus (not the current Workspace)
+   the blue logo turns gray, matching the folder logo's resting color. On
+   hover the action strip takes over the trailing space and the logo hides;
+   leaving the row brings it back. Pointer events stay off so the badge
+   never intercepts a click aimed at the row. */
 .wsm-topicGitBadge{flex:none;width:14px;height:14px;display:inline-flex;align-items:center;justify-content:center;pointer-events:none}
-.wsm-topicGitBadge svg{width:14px;height:14px;color:var(--dsw-alias-state-business-primary)}
-.wsm-topicGitBadge[data-git-warn='true'] svg{color:var(--dsw-alias-state-warn-primary)}
+.wsm-topicGitBadge svg{width:14px;height:14px;color:var(--dsw-alias-label-tertiary)}
+.wsm-topicWorkspaceRow[data-current='true'] .wsm-topicGitBadge svg{color:var(--dsw-alias-state-business-primary)}
+.wsm-topicGitBadge[data-git-warn='true'] svg,
+.wsm-topicWorkspaceRow[data-current='true'] .wsm-topicGitBadge[data-git-warn='true'] svg{color:var(--dsw-alias-state-warn-primary)}
 .wsm-topicArrow{transition:transform 150ms var(--ds-ease-in-out)}
 .wsm-topicArrowOpen{transform:rotate(90deg)}
 .wsm-topicWorkspaceRow .wsm-topicChevron{display:none}

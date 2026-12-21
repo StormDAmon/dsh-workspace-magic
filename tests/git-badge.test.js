@@ -291,10 +291,12 @@ test('the browser bundle polls the git answer and colors the branch badge by sta
   // Yellow is the warning state; blue is the clean state.
   assert.match(client, /'data-git-warn': gitState\.clean \? undefined : 'true'/,
     'a dirty or unpushed repository carries the warning flag')
-  assert.match(client, /\.wsm-topicGitBadge\[data-git-warn='true'\] svg\{color:var\(--dsw-alias-state-warn-primary\)\}/,
-    'the warning flag paints the glyph yellow')
-  assert.match(client, /\.wsm-topicGitBadge svg\{[^}]*color:var\(--dsw-alias-state-business-primary\)/,
-    'the clean state keeps the blue glyph')
+  assert.match(client, /\.wsm-topicGitBadge\[data-git-warn='true'\] svg,\s*\.wsm-topicWorkspaceRow\[data-current='true'\] \.wsm-topicGitBadge\[data-git-warn='true'\] svg\{color:var\(--dsw-alias-state-warn-primary\)\}/,
+    'the warning flag paints the glyph yellow, active or not')
+  assert.match(client, /\.wsm-topicGitBadge svg\{[^}]*color:var\(--dsw-alias-label-tertiary\)/,
+    'the clean state rests gray when its Workspace row is not current')
+  assert.match(client, /\.wsm-topicWorkspaceRow\[data-current='true'\] \.wsm-topicGitBadge svg\{color:var\(--dsw-alias-state-business-primary\)\}/,
+    'the current Workspace row paints the clean glyph blue, like its folder')
   assert.match(client, /'aria-label': gitState\.label/,
     'the badge carries its own accessible label')
   assert.match(client, /'topic\.workspaceGitDirty': '/g, 'the dirty label exists')
