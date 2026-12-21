@@ -274,15 +274,18 @@ test('the browser bundle polls the git answer and colors the branch badge by sta
     'the row reads the dirty flag for its Workspace')
   assert.match(client, /unpushed: gitWorkspaces\.unpushed\.has\(id\)/,
     'the row reads the unpushed flag for its Workspace')
-  // The badge rides INSIDE the folder cell, so that cell is its containing
-  // block: the folder itself gains position:relative and the badge pins to
-  // its corner without occupying a second flex slot in the row.
-  assert.match(client, /\.wsm-topicFolder\{position:relative;color:/,
-    'the folder cell is the badge\u2019s containing block')
-  assert.match(client, /className: 'wsm-topicSlot wsm-topicFolder' \}, \[\s*h\(IconFolderOpenRegular[\s\S]{0,300}className: 'wsm-topicGitBadge'/,
-    'the badge is nested inside the folder cell')
-  assert.match(client, /wsm-topicGitBadge[\s\S]{0,400}IconBranchOutlineRegular/,
-    'the badge draws the shared branch glyph')
+  // The badge is a standard trailing flex item at the far right of the row,
+  // after the action strip — not a corner satellite inside the folder cell.
+  assert.match(client, /className: 'wsm-topicGitBadge'/,
+    'the badge renders in the row')
+  assert.doesNotMatch(client, /className: 'wsm-topicSlot wsm-topicFolder' \}, \[\s*h\(IconFolderOpenRegular[\s\S]{0,300}className: 'wsm-topicGitBadge'/,
+    'the badge no longer rides inside the folder cell')
+  assert.match(client, /\n        gitState === undefined\s*\n\s*\? null\s*\n\s*: h\('span', \{\s*\n\s*key: 'git',\s*\n\s*className: 'wsm-topicGitBadge'/,
+    'the badge renders as the row\u2019s last child, after the action strip')
+  assert.match(client, /wsm-topicGitBadge[\s\S]{0,400}GitRepoLogo/,
+    'the badge draws the inline Git fork glyph')
+  assert.match(client, /function GitRepoLogo\(\{ size = 14 \} = \{\}\) \{[\s\S]{0,500}circle[\s\S]{0,300}circle/,
+    'the Git glyph has its two-node branch silhouette')
   assert.match(client, /gitState === undefined\s*\?\s*null\s*:\s*h\('span'/,
     'the badge renders only while the Host says so')
   // Yellow is the warning state; blue is the clean state.
@@ -301,11 +304,14 @@ test('the browser bundle polls the git answer and colors the branch badge by sta
     'the unpushed label is localized in both languages')
   assert.equal((client.match(/'topic\.workspaceGitDirtyUnpushed': '/g) ?? []).length, 2,
     'the combined label is localized in both languages')
-  // The folder itself never changes, and the badge hides with it on hover.
+  // The logo yields to the action strip on hover and returns when the
+  // pointer leaves; it is a regular 16px flex item, not an absolute corner.
   assert.match(client, /\.wsm-topicWorkspaceRow:hover \.wsm-topicGitBadge\{display:none\}/,
-    'the badge hides together with the folder on hover')
-  assert.match(client, /\.wsm-topicGitBadge\{position:absolute;top:-2px;right:-2px/,
-    'the badge pins to the folder cell\u2019s top-right corner')
+    'the badge hides on hover')
+  assert.match(client, /\.wsm-topicGitBadge\{flex:none;width:14px;height:14px;/,
+    'the badge is a standard 14px trailing flex item')
+  assert.doesNotMatch(client, /\.wsm-topicGitBadge\{[^}]*position:absolute/,
+    'the badge is no longer pinned to a corner')
   assert.match(client, /\.wsm-topicGitBadge\{[^}]*\}/,
     'the badge keeps its own rule')
   assert.doesNotMatch(client, /\.wsm-topicGitBadge\{[^}]*background:/,

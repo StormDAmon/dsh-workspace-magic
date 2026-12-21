@@ -77,7 +77,6 @@ window.__ModuleLoader__.load({
     const {
       Button,
       HoverCard,
-      IconBranchOutlineRegular,
       IconChevronDownOutlineRegular,
       IconChevronRightOutlineRegular,
       IconCloseOutlineRegular,
@@ -697,21 +696,18 @@ window.__ModuleLoader__.load({
    the arrow stays hidden until hover. */
 .wsm-topicChevron{flex:none;display:inline-flex;align-items:center;justify-content:center;width:16px;color:var(--dsw-alias-label-caption)}
 .wsm-topicFolder{position:relative;color:var(--dsw-alias-label-tertiary)}
-/* Git mark: a Workspace whose folder roots a Git repository carries a tiny
-   branch glyph pinned to the folder's top-right corner — the same corner the
-   group badge uses, so the visual language stays one: the folder itself never
-   changes, a small satellite distinguishes it. The badge is a transparent
-   corner glyph (no disc, no outline, no background) so it reads as part of
-   the folder icon in every theme. Its color is the state: blue while the
-   repository is clean, yellow while anything is uncommitted or unpushed
-   (the data-git-warn attribute), so one glance separates a healthy repo from work that
-   still needs a commit or a push. The folder cell is the badge's containing
-   block (position:relative above), so the mark sits on the folder itself
-   instead of escaping into the row; it hides together with the folder on
-   hover (the expand triangle takes the cell). Pointer events stay off so the
-   badge never intercepts a click aimed at the row. */
-.wsm-topicGitBadge{position:absolute;top:-2px;right:-2px;box-sizing:border-box;width:9px;height:9px;display:inline-flex;align-items:center;justify-content:center;pointer-events:none}
-.wsm-topicGitBadge svg{width:9px;height:9px;color:var(--dsw-alias-state-business-primary)}
+/* Git mark: a Workspace whose folder roots a Git repository carries a
+   standard 16px branch logo at the row's far right. It is a normal flex
+   item in the trailing slot, not a corner satellite: it sits after the
+   action strip and is the last thing in the row. Its color is the state:
+   blue while the repository is clean, yellow while anything is uncommitted
+   or unpushed (the data-git-warn attribute), so one glance separates a
+   healthy repo from work that still needs a commit or a push. On hover the
+   action strip takes over the trailing space and the logo hides; leaving
+   the row brings it back. Pointer events stay off so the badge never
+   intercepts a click aimed at the row. */
+.wsm-topicGitBadge{flex:none;width:14px;height:14px;display:inline-flex;align-items:center;justify-content:center;pointer-events:none}
+.wsm-topicGitBadge svg{width:14px;height:14px;color:var(--dsw-alias-state-business-primary)}
 .wsm-topicGitBadge[data-git-warn='true'] svg{color:var(--dsw-alias-state-warn-primary)}
 .wsm-topicArrow{transition:transform 150ms var(--ds-ease-in-out)}
 .wsm-topicArrowOpen{transform:rotate(90deg)}
@@ -725,8 +721,8 @@ window.__ModuleLoader__.load({
 @media (hover:hover){
   .wsm-topicWorkspaceRow:hover .wsm-topicChevron{display:inline-flex}
   .wsm-topicWorkspaceRow:hover .wsm-topicFolder{display:none}
-  /* The badge lives inside the folder cell, so hiding the folder on hover
-     hides the mark with it — one icon at a time, like the shipped rows. */
+  /* The logo yields the trailing slot to the action strip on hover and
+     returns when the pointer leaves. */
   .wsm-topicWorkspaceRow:hover .wsm-topicGitBadge{display:none}
   .wsm-topicWorkspaceRow:hover .wsm-topicRowActions,.wsm-topicWorkspaceRow.wsm-menuOpen .wsm-topicRowActions{display:inline-flex}
 }
@@ -4410,6 +4406,33 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
      * @param {(key: string) => string} t - dictionary lookup.
      * @returns {string} the badge label.
      */
+    /**
+     * The Git repository mark: a branch shaped like the familiar fork glyph —
+     * a left stem ending in a lower node, with an arc sweeping right and up to
+     * an upper node. Drawn inline so the badge does not depend on a UI-primitive
+     * icon and keeps the two-node silhouette at 9px.
+     * @param {object} props - `size` in px.
+     * @returns the glyph element.
+     */
+    function GitRepoLogo({ size = 14 } = {}) {
+      return h('svg', {
+        width: size,
+        height: size,
+        viewBox: '0 0 16 16',
+        fill: 'none',
+        stroke: 'currentColor',
+        strokeWidth: 1.6,
+        strokeLinecap: 'round',
+        strokeLinejoin: 'round',
+        'aria-hidden': 'true',
+      }, [
+        h('path', { key: 'stem', d: 'M4.4 2.2V10' }),
+        h('circle', { key: 'lower', cx: 4.4, cy: 11.6, r: 1.7 }),
+        h('path', { key: 'arc', d: 'M6.1 11.6C8.9 11.6 11.6 9.6 11.6 5.8' }),
+        h('circle', { key: 'upper', cx: 11.6, cy: 4.1, r: 1.7 }),
+      ])
+    }
+
     function gitBadgeLabel(state, t) {
       if (state.dirty && state.unpushed) return t('topic.workspaceGitDirtyUnpushed')
       if (state.dirty) return t('topic.workspaceGitDirty')
@@ -4581,17 +4604,6 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
       }, [
         h('span', { key: 'folder', className: 'wsm-topicSlot wsm-topicFolder' }, [
           h(IconFolderOpenRegular, { key: 'glyph', size: 14 }),
-          gitState === undefined
-            ? null
-            : h('span', {
-                key: 'git',
-                className: 'wsm-topicGitBadge',
-                'data-git-warn': gitState.clean ? undefined : 'true',
-                role: 'img',
-                'aria-label': gitState.label,
-                'data-git-dirty': gitState.dirty ? 'true' : undefined,
-                'data-git-unpushed': gitState.unpushed ? 'true' : undefined,
-              }, h(IconBranchOutlineRegular, { size: 7 })),
         ]),
         h('span', { key: 'chevron', className: 'wsm-topicSlot wsm-topicChevron' },
           h(IconTriangleRightFillRegular, {
@@ -4671,6 +4683,17 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
             }, h(IconNewChatOutlineRegular, { size: 14 })))
             : null,
         ]),
+        gitState === undefined
+          ? null
+          : h('span', {
+              key: 'git',
+              className: 'wsm-topicGitBadge',
+              'data-git-warn': gitState.clean ? undefined : 'true',
+              role: 'img',
+              'aria-label': gitState.label,
+              'data-git-dirty': gitState.dirty ? 'true' : undefined,
+              'data-git-unpushed': gitState.unpushed ? 'true' : undefined,
+            }, h(GitRepoLogo, { size: 14 })),
       ])
       const created = createdLabel(workspace.createdAt, t)
       return h(HoverCard, {
