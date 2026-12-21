@@ -77,6 +77,7 @@ window.__ModuleLoader__.load({
     const {
       Button,
       HoverCard,
+      IconBranchOutlineRegular,
       IconChevronDownOutlineRegular,
       IconChevronRightOutlineRegular,
       IconCloseOutlineRegular,
@@ -139,6 +140,14 @@ window.__ModuleLoader__.load({
     const AUTO_FOLD_SCAN_MS = 20_000
     /** How often the view asks the Host for the latest committed event time of each Session. */
     const SESSION_ACTIVITY_POLL_MS = 5_000
+    /**
+     * How often the view asks the Host which Workspaces live in a Git
+     * repository. The Host answers from its own TTL cache, so this poll is
+     * one cheap stat per unknown Workspace per round; a slower cadence than
+     * the activity poll is plenty for a fact that changes only when a `.git`
+     * entry appears or disappears.
+     */
+    const GIT_PROBE_POLL_MS = 30_000
     /** After a Workspace row is clicked, keep the Session order fixed for this long. */
     const WORKSPACE_CLICK_SORT_HOLD_MS = 30_000
 
@@ -197,6 +206,9 @@ window.__ModuleLoader__.load({
       'exec.deleted': '已删除执行「{name}」',
       'exec.started': '已在前台运行「{name}」',
       'exec.startedBackground': '已在后台运行「{name}」，分页在终端面板里',
+      'exec.degraded.notice': '检测到版本错位：磁盘上有 {n} 条执行记录是更新版本插件写入的，本版本无法识别，执行功能已暂时禁用；请升级插件到 {version} 或更高版本后重启。',
+      'exec.degraded.marker': '执行（版本错位，已禁用；请升级插件）',
+      'exec.degraded.hint': '版本错位：请升级插件到 {version} 或更高版本',
       'exec.done.ok': '后台执行「{name}」已完成',
       'exec.done.failedCode': '后台执行「{name}」失败（退出码 {code}）',
       'exec.done.failedSignal': '后台执行「{name}」失败（信号 {signal}）',
@@ -301,6 +313,10 @@ window.__ModuleLoader__.load({
       'topic.groupFailed': '已折叠，内有报错',
       'topic.groupCritical': '已折叠，内有严重异常',
       'topic.groupRunning': '已折叠，内有运行中的会话',
+      'topic.workspaceGit': '此工作区是 Git 仓库',
+      'topic.workspaceGitDirty': '此工作区是 Git 仓库，有未提交的改动',
+      'topic.workspaceGitUnpushed': '此工作区是 Git 仓库，有未推送的提交',
+      'topic.workspaceGitDirtyUnpushed': '此工作区是 Git 仓库，有未提交的改动和未推送的提交',
       'topic.status.running': '运行中',
       'topic.status.unread': '未读',
       'topic.status.failed': '报错',
@@ -397,6 +413,9 @@ window.__ModuleLoader__.load({
       'exec.deleted': 'Execution "{name}" deleted',
       'exec.started': 'Running "{name}" in the foreground',
       'exec.startedBackground': 'Running "{name}" in the background — its tab is in the terminal panel',
+      'exec.degraded.notice': 'Version mismatch: {n} execution record(s) on disk were written by a newer plugin release and cannot be read by this build, so executions are disabled. Upgrade the plugin to {version} or later and restart.',
+      'exec.degraded.marker': 'Executions (version mismatch, disabled; please upgrade)',
+      'exec.degraded.hint': 'Version mismatch: upgrade the plugin to {version} or later',
       'exec.done.ok': 'Background execution "{name}" finished',
       'exec.done.failedCode': 'Background execution "{name}" failed (exit code {code})',
       'exec.done.failedSignal': 'Background execution "{name}" failed (signal {signal})',
@@ -501,6 +520,10 @@ window.__ModuleLoader__.load({
       'topic.groupFailed': 'Folded with an error inside',
       'topic.groupCritical': 'Folded with a critical error inside',
       'topic.groupRunning': 'Folded with a running Session inside',
+      'topic.workspaceGit': 'This workspace is a Git repository',
+      'topic.workspaceGitDirty': 'This workspace is a Git repository with uncommitted changes',
+      'topic.workspaceGitUnpushed': 'This workspace is a Git repository with unpushed commits',
+      'topic.workspaceGitDirtyUnpushed': 'This workspace is a Git repository with uncommitted changes and unpushed commits',
       'topic.status.running': 'Running',
       'topic.status.unread': 'Unread',
       'topic.status.failed': 'Error',
@@ -673,7 +696,23 @@ window.__ModuleLoader__.load({
    workspace row. The row selector outranks the shared .wsm-topicSlot rule so
    the arrow stays hidden until hover. */
 .wsm-topicChevron{flex:none;display:inline-flex;align-items:center;justify-content:center;width:16px;color:var(--dsw-alias-label-caption)}
-.wsm-topicFolder{color:var(--dsw-alias-label-tertiary)}
+.wsm-topicFolder{position:relative;color:var(--dsw-alias-label-tertiary)}
+/* Git mark: a Workspace whose folder roots a Git repository carries a tiny
+   branch glyph pinned to the folder's top-right corner — the same corner the
+   group badge uses, so the visual language stays one: the folder itself never
+   changes, a small satellite distinguishes it. The badge is a transparent
+   corner glyph (no disc, no outline, no background) so it reads as part of
+   the folder icon in every theme. Its color is the state: blue while the
+   repository is clean, yellow while anything is uncommitted or unpushed
+   (the data-git-warn attribute), so one glance separates a healthy repo from work that
+   still needs a commit or a push. The folder cell is the badge's containing
+   block (position:relative above), so the mark sits on the folder itself
+   instead of escaping into the row; it hides together with the folder on
+   hover (the expand triangle takes the cell). Pointer events stay off so the
+   badge never intercepts a click aimed at the row. */
+.wsm-topicGitBadge{position:absolute;top:-2px;right:-2px;box-sizing:border-box;width:9px;height:9px;display:inline-flex;align-items:center;justify-content:center;pointer-events:none}
+.wsm-topicGitBadge svg{width:9px;height:9px;color:var(--dsw-alias-state-business-primary)}
+.wsm-topicGitBadge[data-git-warn='true'] svg{color:var(--dsw-alias-state-warn-primary)}
 .wsm-topicArrow{transition:transform 150ms var(--ds-ease-in-out)}
 .wsm-topicArrowOpen{transform:rotate(90deg)}
 .wsm-topicWorkspaceRow .wsm-topicChevron{display:none}
@@ -686,6 +725,9 @@ window.__ModuleLoader__.load({
 @media (hover:hover){
   .wsm-topicWorkspaceRow:hover .wsm-topicChevron{display:inline-flex}
   .wsm-topicWorkspaceRow:hover .wsm-topicFolder{display:none}
+  /* The badge lives inside the folder cell, so hiding the folder on hover
+     hides the mark with it — one icon at a time, like the shipped rows. */
+  .wsm-topicWorkspaceRow:hover .wsm-topicGitBadge{display:none}
   .wsm-topicWorkspaceRow:hover .wsm-topicRowActions,.wsm-topicWorkspaceRow.wsm-menuOpen .wsm-topicRowActions{display:inline-flex}
 }
 @media (hover:none){
@@ -766,6 +808,14 @@ window.__ModuleLoader__.load({
    ellipsis does. */
 .wsm-topicExecMarker{color:var(--dsw-alias-label-tertiary)}
 .wsm-topicExecMarker[aria-expanded='true']{color:var(--dsw-alias-label-primary)}
+/* Version-mismatch degradation: the native disabled style already mutes the
+   marker's glyph and blocks its click; this only keeps the hover recolor from
+   pretending a disabled button is pressable. */
+.wsm-topicExecMarker:disabled{color:var(--dsw-alias-label-secondary);cursor:not-allowed}
+.wsm-topicExecMarker:disabled:hover{color:var(--dsw-alias-label-secondary);background:transparent}
+/* Banner inside the manager dialog while records the running build cannot
+   read exist on disk. */
+.wsm-degradedBanner{margin-bottom:8px;padding:8px 10px;border-radius:var(--dsw-radius-sm);background:var(--dsw-alias-state-warn-primary);color:var(--dsw-alias-bg-base);font-size:12px;line-height:1.5;opacity:.9}
 .wsm-topicSessionRow{position:relative;display:flex;align-items:center;gap:6px;height:32px;padding:0 6px 0 calc(18px + var(--dsh-workspace-indent, 0px));border-radius:var(--dsw-radius-sm);cursor:pointer;color:var(--dsw-alias-label-primary);user-select:none}
 /* A Session and a group at the same level share both leading edges: the
    status slot lines up with the group logo, and the title lines up with the
@@ -2630,7 +2680,10 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
 
     /** The group document plus its load. Load failures surface once through `onError`. */
     function createGroupsSource() {
-      const store = createStore({ status: 'loading', groups: [], executions: [], persistence: {}, message: '' })
+      const store = createStore({
+        status: 'loading', groups: [], executions: [], persistence: {}, message: '',
+        executionsDropped: 0, minReadVersion: undefined,
+      })
       let inFlight
       let onError
       let onReady
@@ -2648,6 +2701,10 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
           status: 'ready',
           groups: value.groups ?? [],
           executions: value.executions ?? [],
+          // Records the running validators refused — a store written by a
+          // newer plugin release. Zero after every healthy read.
+          executionsDropped: Number.isSafeInteger(value.executionsDropped) ? value.executionsDropped : 0,
+          minReadVersion: typeof value.minReadVersion === 'string' ? value.minReadVersion : undefined,
           // Workspace id → project-persistence flag. Absent means off.
           persistence,
           projectDirectory: value.projectDirectory ?? '.dsh/dsh-workspace-magic/',
@@ -2669,6 +2726,7 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
               status: 'error',
               groups: [],
               executions: [],
+              executionsDropped: 0,
               persistence: {},
               message: message ?? '',
               routeMissing: error?.code === 'route-missing',
@@ -3842,6 +3900,9 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
       const state = useGroups(current => current)
       const executions = (state.executions ?? []).filter(entry => entry.workspaceId === request.workspaceId
         && (request.groupId === undefined ? entry.groupId === undefined : entry.groupId === request.groupId))
+      // A version mismatch makes every stored execution inert until upgrade:
+      // the rows stay visible so the user sees what exists, under a banner.
+      const degraded = (state.executionsDropped ?? 0) > 0
       /** Full path of one group, for labels in the Workspace-wide manager. */
       const groupPathOf = (groupId) => {
         if (groupId === undefined) return ''
@@ -3884,6 +3945,10 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
           h(Button, { key: 'close', variant: 'outline', onClick: actions.closeDialog }, t('close')),
         ],
       }, h('div', { className: 'wsm-form' },
+        degraded ? h('div', { className: 'wsm-degradedBanner' }, t('exec.degraded.notice', {
+          n: state.executionsDropped,
+          version: state.minReadVersion ?? '',
+        })) : null,
         executions.length === 0
           ? h('div', { className: 'wsm-hint' }, t('exec.empty'))
           : h('div', { className: 'wsm-pickList' }, executions.map(execution => h('div', {
@@ -3912,6 +3977,9 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
                 key: 'run',
                 variant: 'ghost',
                 size: 'sm',
+                // Unreadable records must not run: the list is incomplete
+                // and a command's shape may be newer than this build reads.
+                disabled: degraded,
                 onClick: () => { actions.runExecution(execution) },
               }, t('exec.run')),
               h(Button, {
@@ -4334,6 +4402,22 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
     }
 
     /**
+     * The accessible label of a Workspace row's Git badge: names the reason
+     * the badge is yellow, or simply says the folder is a repository while it
+     * is clean. Keeping the selector pure lets the color and the words stay
+     * driven by the same flags.
+     * @param {{dirty: boolean, unpushed: boolean}} state - Host-reported git state.
+     * @param {(key: string) => string} t - dictionary lookup.
+     * @returns {string} the badge label.
+     */
+    function gitBadgeLabel(state, t) {
+      if (state.dirty && state.unpushed) return t('topic.workspaceGitDirtyUnpushed')
+      if (state.dirty) return t('topic.workspaceGitDirty')
+      if (state.unpushed) return t('topic.workspaceGitUnpushed')
+      return t('topic.workspaceGit')
+    }
+
+    /**
      * Nest Workspaces the way the shipped "Workspace tree" grouping does: a
      * Workspace whose directory lies inside another registered Workspace's
      * directory becomes that Workspace's child (nearest ancestor wins), so a
@@ -4419,13 +4503,21 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
      * its active tint even while folded. The row's gesture and its menu
      * button share one opener id, so both mark the same open menu; the
      * execution marker has its own, and either open menu pins the row.
+     *
+     * A Workspace whose directory roots a Git repository (`gitState`, answered
+     * by the Host from the folder's `.git` entry plus Git's own status) carries
+     * a tiny branch badge on the folder's top-right corner — the folder stays
+     * the folder, a small satellite distinguishes it from plain directories.
+     * The badge is blue while the repository is clean and yellow while it has
+     * uncommitted work or unpushed commits; its accessible label names the
+     * reason so the light is never color-only information.
      */
     function TopicWorkspaceRow({
       workspace, collapsed, containsCurrent, containsCurrentDescendant, onToggle, onCreate,
       newShortcut, home, getTriggerProps, toggleMenu, useOpener, useWorkspaceAccess,
       dropActive, onDragOverTarget, onDragLeave, onDropSession,
       onDragOverGroup, onDropGroup,
-      executions, executionsMenuOpener, onRunExecutions, t,
+      executions, executionsDegraded, executionsMenuOpener, onRunExecutions, gitState, t,
     }) {
       const menuOpener = useId()
       const menuOpen = typeof useOpener === 'function'
@@ -4487,8 +4579,20 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
         },
         ...getTriggerProps(menuTarget, undefined, menuOpener),
       }, [
-        h('span', { key: 'folder', className: 'wsm-topicSlot wsm-topicFolder' },
-          h(IconFolderOpenRegular, { size: 14 })),
+        h('span', { key: 'folder', className: 'wsm-topicSlot wsm-topicFolder' }, [
+          h(IconFolderOpenRegular, { key: 'glyph', size: 14 }),
+          gitState === undefined
+            ? null
+            : h('span', {
+                key: 'git',
+                className: 'wsm-topicGitBadge',
+                'data-git-warn': gitState.clean ? undefined : 'true',
+                role: 'img',
+                'aria-label': gitState.label,
+                'data-git-dirty': gitState.dirty ? 'true' : undefined,
+                'data-git-unpushed': gitState.unpushed ? 'true' : undefined,
+              }, h(IconBranchOutlineRegular, { size: 7 })),
+        ]),
         h('span', { key: 'chevron', className: 'wsm-topicSlot wsm-topicChevron' },
           h(IconTriangleRightFillRegular, {
             size: 14,
@@ -4527,15 +4631,22 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
           executions !== undefined && executions.length > 0 && typeof onRunExecutions === 'function'
             ? h(Tooltip, {
                 key: 'executions',
-                label: t('topic.executionsWorkspace', { name: workspace.title }),
+                label: executionsDegraded === true
+                  ? t('exec.degraded.marker')
+                  : t('topic.executionsWorkspace', { name: workspace.title }),
                 side: 'bottom', align: 'end', delayMs: 500, portal: true,
               }, h('button', {
                 type: 'button',
                 className: 'wsm-topicIconBtn wsm-topicExecMarker',
                 'data-context-menu-trigger': '',
-                'aria-label': t('topic.executionsWorkspace', { name: workspace.title }),
+                'aria-label': executionsDegraded === true
+                  ? t('exec.degraded.marker')
+                  : t('topic.executionsWorkspace', { name: workspace.title }),
                 'aria-haspopup': 'menu',
                 'aria-expanded': execMenuOpen === true,
+                // A version mismatch makes the control inert: the records
+                // behind this list are unreadable until the plugin upgrades.
+                disabled: executionsDegraded === true,
                 onPointerDown: (event) => { event.stopPropagation() },
                 onClick: (event) => {
                   event.stopPropagation()
@@ -4737,7 +4848,7 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
       onToggle, onNewSession, onDragStart, onDragEnd,
       onDragOverTarget, onDropSession, onDragOverGroup, onDropGroup, onDragLeave,
       getTriggerProps, menuOpener, useOpener,
-      executions, executionsMenuOpener, onRunExecutions, t,
+      executions, executionsDegraded, executionsMenuOpener, onRunExecutions, t,
     }) {
       const menuOpen = typeof useOpener === 'function'
         ? useOpener(opener => opener === menuOpener)
@@ -4763,15 +4874,22 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
         executions !== undefined && executions.length > 0 && typeof onRunExecutions === 'function'
           ? h(Tooltip, {
             key: 'executions',
-            label: t('topic.executionsAria', { name: group.name }),
+            label: executionsDegraded === true
+              ? t('exec.degraded.marker')
+              : t('topic.executionsAria', { name: group.name }),
             side: 'bottom', align: 'end', delayMs: 500, portal: true,
           }, h('button', {
             type: 'button',
             className: 'wsm-topicIconBtn wsm-topicExecMarker',
             'data-context-menu-trigger': '',
-            'aria-label': t('topic.executionsAria', { name: group.name }),
+            'aria-label': executionsDegraded === true
+              ? t('exec.degraded.marker')
+              : t('topic.executionsAria', { name: group.name }),
             'aria-haspopup': 'menu',
             'aria-expanded': execMenuOpen === true,
+            // A version mismatch makes the control inert: the records
+            // behind this list are unreadable until the plugin upgrades.
+            disabled: executionsDegraded === true,
             onPointerDown: (event) => { event.stopPropagation() },
             onClick: (event) => {
               event.stopPropagation()
@@ -5048,6 +5166,10 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
         groups.store.subscribe,
         groups.store.getSnapshot,
       )
+      // Version-mismatch degradation: the Host refused execution records a
+      // newer release wrote, so every execution button grays out with one
+      // shared hint until the plugin is upgraded.
+      const executionsDegraded = (groupsState?.executionsDropped ?? 0) > 0
       // Abnormal-termination marks, derived from each Session's log by the
       // Host; this view only mirrors them and keeps the dismissal floors.
       const interruptedMarks = useSyncExternalStore(
@@ -5062,6 +5184,13 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
       const [sessionEventTimes, setSessionEventTimes] = useState({})
       /** sessionId → first local view of an unread delivery; display only. */
       const [sessionViewTimes, setSessionViewTimes] = useState({})
+      /**
+       * Host-reported Git state per Workspace id: `git` marks a repository,
+       * `dirty` marks uncommitted work, `unpushed` marks commits not yet
+       * pushed. The badge is blue while clean and yellow while either flag is
+       * set. Each Set changes by identity only, so an unchanged poll is free.
+       */
+      const [gitWorkspaces, setGitWorkspaces] = useState(() => ({ git: new Set(), dirty: new Set(), unpushed: new Set() }))
       const sessionActivityCancelledRef = useRef(false)
       const sessionActivityInflightRef = useRef(new Map())
       const sessionDeliveryViewedRef = useRef(new Set())
@@ -5305,6 +5434,52 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
       useEffect(() => () => {
         sessionActivityCancelledRef.current = true
       }, [])
+      // Ask the Host which Workspaces root a Git repository, on its own slower
+      // poll: the answer is one stat per unknown Workspace per round behind a
+      // Host cache, and the fact moves only when a `.git` entry appears or is
+      // deleted. An older Host without that operation simply leaves every
+      // folder unmarked (the catch below). The request is skipped entirely
+      // while no Workspace is registered, so an empty sidebar never polls.
+      const liveWorkspaceIds = useMemo(
+        () => workspaceItems.map(workspace => workspace.workspaceId),
+        [workspaceItems],
+      )
+      const liveWorkspaceIdsKey = liveWorkspaceIds.join('\n')
+      const liveWorkspaceIdsRef = useRef(liveWorkspaceIds)
+      liveWorkspaceIdsRef.current = liveWorkspaceIds
+      useEffect(() => {
+        let cancelled = false
+        const refreshGitWorkspaces = async () => {
+          const workspaceIds = liveWorkspaceIdsRef.current
+          if (workspaceIds.length === 0) return
+          try {
+            const value = await call('gitWorkspaces', { workspaceIds })
+            if (cancelled || value === null || typeof value !== 'object') return
+            const next = {
+              git: new Set(Array.isArray(value.git) ? value.git : []),
+              dirty: new Set(Array.isArray(value.dirty) ? value.dirty : []),
+              unpushed: new Set(Array.isArray(value.unpushed) ? value.unpushed : []),
+            }
+            setGitWorkspaces(previous => {
+              // Same membership in all three sets means no state change at all.
+              const same = (left, right) => left.size === right.size && [...right].every(id => left.has(id))
+              if (same(previous.git, next.git) && same(previous.dirty, next.dirty) && same(previous.unpushed, next.unpushed)) {
+                return previous
+              }
+              return next
+            })
+          } catch {
+            // No Host git endpoint (older Host) or a transient failure: every
+            // folder keeps its current mark until the next round.
+          }
+        }
+        void refreshGitWorkspaces()
+        const timer = window.setInterval(() => { void refreshGitWorkspaces() }, GIT_PROBE_POLL_MS)
+        return () => {
+          cancelled = true
+          window.clearInterval(timer)
+        }
+      }, [liveWorkspaceIdsKey])
       /** Persist the first view of one unread AI delivery, then re-read it. */
       const refreshSessionOnInspect = useCallback(async (sessionId) => {
         if (sessionId === undefined || byId[sessionId]?.blank === true) return
@@ -5887,6 +6062,7 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
             getTriggerProps,
             menuOpener: `wsm-group-menu:${group.id}`,
             executions: executionsOf(groupsState, group.workspaceId, group.id),
+            executionsDegraded,
             executionsMenuOpener: `wsm-group-executions:${group.id}`,
             onRunExecutions: menuFacts.toggleExecutions?.(`wsm-group-executions:${group.id}`, {
               kind: 'workspace-magic.executions',
@@ -5999,7 +6175,18 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
             useOpener: menuFacts.useOpener,
             useWorkspaceAccess: menuFacts.useWorkspaceAccess,
             executions: executionsOf(groupsState, id, undefined),
+            executionsDegraded,
             executionsMenuOpener: `wsm-workspace-executions:${id}`,
+            gitState: gitWorkspaces.git.has(id)
+              ? (() => {
+                  const state = {
+                    clean: !gitWorkspaces.dirty.has(id) && !gitWorkspaces.unpushed.has(id),
+                    dirty: gitWorkspaces.dirty.has(id),
+                    unpushed: gitWorkspaces.unpushed.has(id),
+                  }
+                  return { ...state, label: gitBadgeLabel(state, t) }
+                })()
+              : undefined,
             onRunExecutions: menuFacts.toggleExecutions?.(`wsm-workspace-executions:${id}`, {
               kind: 'workspace-magic.executions',
               value: {
@@ -6048,6 +6235,7 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
         const noticeQueue = []
         let noticeSeq = 0
         let compatAnnounced = false
+        let degradedAnnounced = false
 
         const notify = (text) => {
           const notice = { text, seq: ++noticeSeq }
@@ -6197,6 +6385,16 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
           const running = typeof value?.dshVersion === 'string' ? value.dshVersion : ''
           if (running !== '' && running !== ADAPTED_DSH_VERSION) {
             notify(t('notice.compatMode', { version: running }))
+          }
+          // A newer plugin release wrote records this build's validators
+          // refuse, so the execution lists are quietly incomplete. Say so
+          // once per page; the rows keep a disabled execution control with
+          // the same hint while the mismatch lasts.
+          if ((value?.executionsDropped ?? 0) > 0) {
+            notify(t('exec.degraded.notice', {
+              n: value.executionsDropped,
+              version: value.minReadVersion ?? '',
+            }))
           }
         })
         groups.load()
@@ -6515,6 +6713,14 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
         /** Run one execution in its chosen mode. */
         const runExecution = (execution) => {
           if (execution === undefined) return
+          // Last line of defense: while unreadable records exist on disk, no
+          // execution runs, even if a caller slipped past a disabled button
+          // (a stale submenu, a future dialog, an extension point). The
+          // record this action received may itself be from an older snapshot.
+          if ((groups.store.getSnapshot().executionsDropped ?? 0) > 0) {
+            notify(t('exec.degraded.hint', { version: groups.store.getSnapshot().minReadVersion ?? '' }))
+            return
+          }
           void runInTerminalDock(execution, execution.mode === 'background')
         }
 
@@ -6771,6 +6977,8 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
             // to their own group's menu and manager, never to the Workspace.
             const executions = (state.executions ?? []).filter(entry => entry.workspaceId === workspaceId
               && entry.groupId === undefined)
+            // A version mismatch grays the execution rows out below.
+            const executionsDegraded = (state.executionsDropped ?? 0) > 0
             const rows = [
               {
                 id: 'new-group',
@@ -6790,6 +6998,9 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
                 id: 'manage-executions',
                 label: t('execMenu.manage'),
                 icon: { key: 'workspace-magic.manage' },
+                // A version mismatch grays every execution row out: the
+                // records behind this list are unreadable until an upgrade.
+                disabled: executionsDegraded,
                 run: () => { openDialog({ kind: 'execution.manage', workspaceId, workspaceTitle: displayTitle, cwd: path }) },
               })
             }
@@ -6798,6 +7009,7 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
                 id: 'run-execution',
                 label: t('execMenu.run'),
                 icon: { key: 'workspace-magic.run' },
+                disabled: executionsDegraded,
                 children: executionRunRows(executions, actions),
               })
             }
@@ -7031,6 +7243,8 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
             // their own execution menus.
             const executions = (state.executions ?? []).filter(entry => entry.workspaceId === group.workspaceId
               && entry.groupId === group.id)
+            // A version mismatch grays the execution rows out below.
+            const executionsDegraded = (state.executionsDropped ?? 0) > 0
             const rows = [
               {
                 id: 'new-subgroup',
@@ -7049,12 +7263,16 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
                   id: 'manage-executions',
                   label: t('execMenu.manage'),
                   icon: { key: 'workspace-magic.manage' },
+                  // A version mismatch grays every execution row out: the
+                  // records behind this list are unreadable until an upgrade.
+                  disabled: executionsDegraded,
                   run: () => { openDialog({ kind: 'execution.manage', workspaceId: group.workspaceId, groupId: group.id, cwd: workspacePath(group.workspaceId), workspaceTitle: workspaceTitle(group.workspaceId) }) },
                 },
                 {
                   id: 'run-execution',
                   label: t('execMenu.run'),
                   icon: { key: 'workspace-magic.run' },
+                  disabled: executionsDegraded,
                   children: executionRunRows(executions, actions),
                 },
               ]),
@@ -7099,6 +7317,7 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
             const workspaceId = target.workspaceId
             const executions = executionsOf(state, workspaceId, groupId)
             if (executions.length === 0) return []
+            const degraded = (state.executionsDropped ?? 0) > 0
             const scope = groupId === undefined
               ? { workspaceId, cwd: target.path, workspaceTitle: target.displayTitle }
               : {
@@ -7108,16 +7327,25 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
                 workspaceTitle: workspaceTitle(workspaceId),
               }
             return [
+              // The mismatch hint leads so a user who clicked the grayed
+              // marker still learns why the two rows below are inert.
+              ...(degraded ? [{
+                id: 'degraded-hint',
+                label: t('exec.degraded.hint'),
+                disabled: true,
+              }] : []),
               {
                 id: 'manage-executions',
                 label: t('execMenu.manage'),
                 icon: { key: 'workspace-magic.manage' },
+                disabled: degraded,
                 run: () => { openDialog({ kind: 'execution.manage', ...scope }) },
               },
               {
                 id: 'run-execution',
                 label: t('execMenu.run'),
                 icon: { key: 'workspace-magic.run' },
+                disabled: degraded,
                 children: executionRunRows(executions, actions),
               },
             ]

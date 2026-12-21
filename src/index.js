@@ -15,6 +15,7 @@
  * @module dsh-workspace-magic
  */
 
+import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { mkdir, readdir, stat } from 'node:fs/promises'
@@ -25,7 +26,7 @@ import {
   disposeObservation,
   foldTurnBoundary,
 } from './interrupted.js'
-import { WorkspaceStore } from './store.js'
+import { MIN_READ_VERSION, WorkspaceStore } from './store.js'
 import { createTerminalManager } from './terminal.js'
 
 /** Absolute route the browser half calls. */
@@ -1019,6 +1020,11 @@ async function serve(store, request, context) {
   if (body.op === 'dismissInterrupted') {
     return serveDismissInterrupted(body, context)
   }
+  // The git marks answer the browser's own poll without reading or publishing
+  // the group document, like the session-activity answer it rides beside.
+  if (body.op === 'gitWorkspaces') {
+    return serveGitWorkspaces(body, context)
+  }
   const operation = OPERATIONS[body.op]
   if (operation === undefined) {
     return json({ ok: false, code: 'unknown-operation', message: `unknown operation ${body.op}` }, 400)
@@ -1194,6 +1200,11 @@ function stateValue(document, context) {
   return {
     groups: document.groups,
     executions: document.executions ?? [],
+    // Records on disk the running validators refused (a store written by a
+    // newer plugin release). The browser grays every execution button out
+    // and asks for an upgrade instead of showing a quietly short list.
+    executionsDropped: context.droppedExecutions(),
+    minReadVersion: MIN_READ_VERSION,
     persistence: context.persistence(),
     projectDirectory: PROJECT_STORE_RELATIVE,
     platform: process.platform,
@@ -1281,6 +1292,138 @@ async function createDirectoryFallback(parent, name) {
 }
 
 /**
+ * Detect the repository rooted at one Workspace directory, without shelling
+ * out to Git. A `.git` entry is enough, whatever its kind: Git itself accepts
+ * both spellings — a plain directory is a repository's object store, a file
+ * is a worktree or submodule pointer — so the answer covers normal clones,
+ * worktrees and submodules alike, and a folder without one never mislabels
+ * itself a repository.
+ * @param {string} path - absolute Workspace directory.
+ * @returns {Promise<boolean>} whether this directory roots a repository.
+ */
+export async function isGitRepository(path) {
+  try {
+    await stat(join(path, '.git'))
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Ask the installed Git whether a repository has uncommitted work (staged or
+ * unstaged, tracked or untracked) or commits that were never pushed. Read
+ * with `--no-optional-locks` so a poll never writes Git's index refresh:
+ * inspecting a repository must not itself dirty the working tree. Both Git
+ * failures and a missing upstream mean "not known to be dirty", never an
+ * error — the badge only turns yellow on positive evidence.
+ * @param {string} path - absolute Workspace directory rooting the repository.
+ * @returns {Promise<{ dirty: boolean, unpushed: boolean }>}
+ */
+export async function readGitStatus(path) {
+  const run = (args) => new Promise((resolve) => {
+    execFile('git', ['--no-optional-locks', ...args], {
+      cwd: path,
+      timeout: 4000,
+      maxBuffer: 4 * 1024 * 1024,
+      windowsHide: true,
+    }, (error, stdout) => resolve({ ok: error === null, stdout: typeof stdout === 'string' ? stdout : '' }))
+  })
+  const [status, ahead] = await Promise.all([
+    // Porcelain short format: `??` is untracked, any other line is a change
+    // (staged or unstaged, including deletions and renames). Ignored files
+    // stay silent without `--ignored`.
+    run(['status', '--porcelain']),
+    // `<left>\t<right>` counts commits only on the upstream and only on HEAD.
+    // A repository without an upstream fails here and simply never turns
+    // yellow for "unpushed": there is no remote to compare against.
+    run(['rev-list', '--left-right', '--count', '@{u}...HEAD']),
+  ])
+  const dirty = status.ok && status.stdout.trim() !== ''
+  let unpushed = false
+  if (ahead.ok) {
+    const right = Number.parseInt(ahead.stdout.trim().split(/\s+/)[1] ?? '0', 10)
+    unpushed = Number.isFinite(right) && right > 0
+  }
+  return { dirty, unpushed }
+}
+
+/** How long a git answer may be reused before the next request re-probes. */
+const GIT_PROBE_TTL_MS = 10_000
+/** Most Workspaces one git answer may probe; the rest stay unmarked until the next round. */
+const GIT_PROBE_LIMIT = 200
+
+/**
+ * A small time-to-better cache over one Workspace's Git state: the answer
+ * lives GIT_PROBE_TTL_MS, so a repo created, dirtied or pushed a moment ago
+ * is picked up on the poll after the next without a probe per request.
+ * Failures are not cached — a transient hiccup retries at once.
+ * @returns {{ cached: (id: string) => { git: boolean, dirty: boolean, unpushed: boolean }, refresh: (paths: Array<{id: string, path: string}>) => Promise<void> }}
+ */
+export function createGitWorkspacesProbe() {
+  const cache = new Map()
+  const EMPTY = { git: false, dirty: false, unpushed: false }
+  return {
+    /** The fresh cached state of one Workspace, or an all-false state while it awaits the probe below. */
+    cached(id) {
+      const hit = cache.get(id)
+      return hit !== undefined && hit.expires > Date.now() ? hit.value : EMPTY
+    },
+    /** Probe every unknown or stale Workspace, oldest expiry first, within the per-round budget. */
+    async refresh(paths) {
+      const now = Date.now()
+      const due = paths.filter((entry) => {
+        const hit = cache.get(entry.id)
+        return hit === undefined || hit.expires <= now
+      })
+      due.sort((left, right) => (cache.get(left.id)?.expires ?? 0) - (cache.get(right.id)?.expires ?? 0))
+      for (const entry of due.slice(0, GIT_PROBE_LIMIT)) {
+        let value = EMPTY
+        if (await isGitRepository(entry.path)) {
+          const { dirty, unpushed } = await readGitStatus(entry.path)
+          value = { git: true, dirty, unpushed }
+        }
+        cache.set(entry.id, { value, expires: Date.now() + GIT_PROBE_TTL_MS })
+      }
+    },
+  }
+}
+
+/**
+ * Answer which Workspaces live in a Git repository, and which of those have
+ * uncommitted work or unpushed commits. Deliberately separate from the group
+ * document — like the session-activity answer, the browser refreshes it on
+ * its own poll and the response never reads or publishes groups. Unknown ids
+ * are simply absent, so an older browser half that asks for a Workspace
+ * registered after this answer keeps its unmarked folder.
+ * @param {object} body - POSTed body naming `gitWorkspaces` and `workspaceIds`.
+ * @param {object} context - Host context holding the git probe and the registry accessor.
+ * @returns {Promise<Response>} the JSON answer `{ git: string[], dirty: string[], unpushed: string[] }`.
+ */
+async function serveGitWorkspaces(body, context) {
+  const requested = Array.isArray(body.workspaceIds) ? body.workspaceIds : []
+  const ids = [...new Set(requested.filter(id => typeof id === 'string' && id !== ''))].slice(0, 2000)
+  const paths = []
+  for (const id of ids) {
+    const path = context.workspacePath?.(id)
+    if (typeof path !== 'string' || path === '' || !isAbsolute(path)) continue
+    paths.push({ id, path })
+  }
+  await context.gitProbe?.refresh(paths)
+  const git = []
+  const dirty = []
+  const unpushed = []
+  for (const entry of paths) {
+    const state = context.gitProbe?.cached(entry.id)
+    if (state?.git !== true) continue
+    git.push(entry.id)
+    if (state.dirty) dirty.push(entry.id)
+    if (state.unpushed) unpushed.push(entry.id)
+  }
+  return json({ ok: true, value: { git, dirty, unpushed } })
+}
+
+/**
  * Register the group endpoint and its durable store.
  * @param {object} ctx - Host plugin context.
  */
@@ -1306,6 +1449,8 @@ export function apply(ctx) {
   const hostContext = {
     sessionActivity: () => sessionActivity,
     interruptedTracker: () => interrupted,
+    /** Small TTL cache behind the git marks the browser polls. */
+    gitProbe: createGitWorkspacesProbe(),
     /**
      * Make sure the acknowledgements are in memory. A mark answered before
      * that load would re-mark a Session the user already cleared, so the first
@@ -1369,6 +1514,7 @@ export function apply(ctx) {
       }
     },
     persistence: () => store.projectWorkspaces(),
+    droppedExecutions: () => store.droppedExecutions(),
     setPersistence: (workspaceId, path, enabled) => store.setPersistence(workspaceId, path, enabled),
     /**
      * Absolute directory of one registered Workspace, read from the registry

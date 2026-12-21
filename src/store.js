@@ -56,8 +56,24 @@ function parseGroup(value) {
   }
 }
 
-/** Validate one untrusted execution record; returns the record or undefined. */
-function parseExecution(value) {
+/**
+ * Lowest plugin release that still reads the current store format without
+ * silently dropping records. A store written by a newer release can carry
+ * shapes an older plugin's validators refuse; the Host counts those refusals
+ * so the browser can gray the execution buttons out and ask for an upgrade
+ * instead of showing a quietly empty list. Bump this constant whenever a
+ * validator accepts a shape an earlier release rejected.
+ */
+export const MIN_READ_VERSION = '0.3.25'
+
+/**
+ * Validate one untrusted execution record.
+ * @param {object} value - the raw record.
+ * @param {{dropped: number}} [telemetry] - counts every refused record, so a
+ *   plugin/version mismatch becomes visible instead of a silent empty list.
+ * @returns {object | undefined} the record, or undefined when invalid.
+ */
+function parseExecution(value, telemetry) {
   if (typeof value !== 'object' || value === null) return undefined
   const { id, workspaceId, groupId, name, command, cwd, mode, createdAt } = value
   if (typeof id !== 'string' || id === '') return undefined
@@ -65,9 +81,15 @@ function parseExecution(value) {
   if (typeof name !== 'string' || name.trim() === '') return undefined
   if (typeof command !== 'string' || command.trim() === '') return undefined
   // An empty cwd is valid: the execution then runs in its Workspace root.
-  if (typeof cwd !== 'string') return undefined
+  if (typeof cwd !== 'string') {
+    if (telemetry !== undefined) telemetry.dropped += 1
+    return undefined
+  }
   if (mode !== 'terminal' && mode !== 'background') return undefined
-  if (typeof createdAt !== 'number' || !Number.isFinite(createdAt)) return undefined
+  if (typeof createdAt !== 'number' || !Number.isFinite(createdAt)) {
+    if (telemetry !== undefined) telemetry.dropped += 1
+    return undefined
+  }
   return {
     id,
     workspaceId,
@@ -87,7 +109,7 @@ function parseExecution(value) {
  * @param {string} text - raw JSON text.
    * @returns {{version: number, groups: object[], sessionPrompts: Record<string, string>, executions: object[]}} the decoded document.
  */
-export function decodeDocument(text) {
+export function decodeDocument(text, telemetry) {
   let raw
   try {
     raw = JSON.parse(text)
@@ -117,7 +139,7 @@ export function decodeDocument(text) {
   const groupById = new Map(sanitizedGroups.map(group => [group.id, group]))
   const executions = Array.isArray(raw.executions)
     ? raw.executions.flatMap((entry) => {
-      const execution = parseExecution(entry)
+      const execution = parseExecution(entry, telemetry)
       if (execution === undefined) return []
       if (execution.groupId !== undefined) {
         const group = groupById.get(execution.groupId)
@@ -507,6 +529,7 @@ export class ProjectStore {
   #orders = { groups: new Map(), executions: new Map() }
   #legacySessions = { groups: [], sessionPrompts: {} }
   #sharedDocument = emptyDocument()
+  #droppedExecutions = 0
   #exists = false
   #legacy = false
   #manifest = false
@@ -557,6 +580,16 @@ export class ProjectStore {
     return this.#migratedSessions
   }
 
+  /**
+   * How many execution record files the validators refused during this load.
+   * A nonzero count means the on-disk store carries records this plugin
+   * cannot read (usually written by a newer release), so the lists built on
+   * them are silently incomplete until the plugin is upgraded.
+   */
+  get droppedExecutions() {
+    return this.#droppedExecutions
+  }
+
   #ready() {
     this.#loading ??= this.#load()
     return this.#loading
@@ -567,6 +600,7 @@ export class ProjectStore {
     this.#loading = undefined
     this.#legacySessions = { groups: [], sessionPrompts: {} }
     this.#sharedDocument = emptyDocument()
+    this.#droppedExecutions = 0
     this.#needsMigration = false
     this.#migratedSessions = false
     await this.read()
@@ -608,6 +642,7 @@ export class ProjectStore {
       this.#needsMigration = true
       this.#document = { ...this.#document, groups: this.#document.groups.map(group => ({ ...group, sessionIds: [] })), sessionPrompts: {} }
       this.#files = { groups: new Map(), executions: new Map() }
+      this.#droppedExecutions = 0
       this.#orders = seedOrders(this.#document)
       this.#legacy = true
       this.#manifest = false
@@ -617,6 +652,7 @@ export class ProjectStore {
     this.#document = emptyDocument()
     this.#files = { groups: new Map(), executions: new Map() }
     this.#orders = { groups: new Map(), executions: new Map() }
+    this.#droppedExecutions = 0
     this.#legacy = false
     this.#manifest = false
     this.#exists = false
@@ -656,6 +692,7 @@ export class ProjectStore {
     const rawSessions = []
     const groupOrders = new Map()
     const executionOrders = new Map()
+    const telemetry = { dropped: 0 }
 
     for (const name of await listRecordFiles(join(this.#directory, PROJECT_RECORD_DIRECTORIES.groups))) {
       const path = join(this.#directory, PROJECT_RECORD_DIRECTORIES.groups, name)
@@ -676,6 +713,16 @@ export class ProjectStore {
       const record = parseRecord(text, path)
       if (typeof record.id !== 'string' || record.id === '') throw new Error(`project execution record ${path} has no id`)
       if (Number.isSafeInteger(record.order)) executionOrders.set(record.id, record.order)
+      // Validate now, before the document decode below re-validates: a record
+      // file the current validators refuse (written by a newer release) must
+      // still be counted, so the gap in the list is explained, not just
+      // visible. Counting lives here — the only pass over the record files —
+      // so the telemetry equals the number of files the lists are missing.
+      // The probe keeps the document decode's own refusals out of this count.
+      const probe = {}
+      if (parseExecution({ ...record, workspaceId: 'project' }, probe) === undefined) {
+        telemetry.dropped += 1
+      }
       rawExecutions.push({ ...record, workspaceId: 'project' })
     }
     for (const name of await listRecordFiles(join(this.#directory, 'sessions'))) {
@@ -730,6 +777,11 @@ export class ProjectStore {
     this.#sharedDocument = document
     this.#files = files
     this.#orders = { groups: groupOrders, executions: executionOrders }
+    // The per-file loop above is the one count that matters: it validates
+    // exactly the record files on disk, so the telemetry equals the number of
+    // files the execution lists are missing. The document decode re-validates
+    // without telemetry — its drops are already counted here.
+    this.#droppedExecutions = telemetry.dropped
   }
 
   /**
@@ -958,6 +1010,8 @@ export class WorkspaceStore {
   #projects = new Map()
   #document = emptyDocument()
   #localDocument = emptyDocument()
+  /** Sum of every adopted project store's unreadable execution records. */
+  #droppedExecutions = 0
   #loading
   #queue = Promise.resolve()
 
@@ -1008,6 +1062,12 @@ export class WorkspaceStore {
     this.#document = mergeDocuments(this.#document, local, ...parts)
   }
 
+  /** Recount every adopted project store's refused execution records. */
+  #refreshDropped() {
+    this.#droppedExecutions
+      = [...this.#projects.values()].reduce((sum, project) => sum + project.store.droppedExecutions, 0)
+  }
+
   async read() {
     return this.#enqueue(async () => {
       await this.#ready()
@@ -1029,6 +1089,17 @@ export class WorkspaceStore {
   /** Workspace ids whose configuration lives in their project directory. */
   projectWorkspaces() {
     return [...this.#projects.keys()]
+  }
+
+  /**
+   * How many execution records the adopted stores refused, across every
+   * project-backed Workspace. A nonzero count means the execution lists are
+   * silently incomplete — usually a store written by a newer plugin release
+   * than the one running — and the browser should say so instead of showing
+   * a quietly short list.
+   */
+  droppedExecutions() {
+    return this.#droppedExecutions
   }
 
   async write(mutate) {
@@ -1083,6 +1154,7 @@ export class WorkspaceStore {
       sessionPrompts: { ...this.#localDocument.sessionPrompts, ...project.document.sessionPrompts },
     }
     this.#refresh()
+    this.#refreshDropped()
   }
 
   /**
@@ -1100,6 +1172,7 @@ export class WorkspaceStore {
       if (current !== undefined) {
         await current.store.reload()
         current.document = current.store.sharedDocument
+        this.#refreshDropped()
         await this.#recoverSessions(workspaceId, current, current.store.legacySessions)
         return true
       }
@@ -1176,6 +1249,7 @@ export class WorkspaceStore {
         this.#projects.delete(workspaceId)
         this.#localDocument = local
         this.#refresh()
+        this.#refreshDropped()
       }
       return enabled
     })

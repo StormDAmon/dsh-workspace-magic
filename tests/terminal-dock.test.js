@@ -74,8 +74,8 @@ test('the foreground execution path creates a Host terminal tab instead of a sid
     'the execution name, directory and command go to the Host terminal manager')
   assert.match(client, /const cwd = storedCwd === ''\s*\? \(typeof root === 'string' \? root : ''\)\s*: \(isRelativeCwd\(storedCwd\) && typeof root === 'string'\s*\? composeWorkspacePath\(root, storedCwd\)\s*: storedCwd\)/,
     'an empty cwd falls back to the Workspace root and a relative cwd is resolved against it before the Host spawns the shell')
-  assert.match(client, /const runExecution = \(execution\) => \{\s*if \(execution === undefined\) return\s*void runInTerminalDock\(execution, execution\.mode === 'background'\)/,
-    'both modes run through the same terminal-tab path, flagged by mode')
+  assert.match(client, /const runExecution = \(execution\) => \{\s*if \(execution === undefined\) return\s*\/\/ Last line of defense[\s\S]*?executionsDropped[\s\S]*?void runInTerminalDock\(execution, execution\.mode === 'background'\)/,
+    'both modes run through the same terminal-tab path, flagged by mode, and a version-mismatch degradation refuses every run')
   assert.match(client, /if \(background\) \{\s*notify\(t\('exec\.startedBackground', \{ name: execution\.name \}\)\)\s*watchBackgroundRun\(execution, info\)\s*\} else \{\s*terminal\.activate\(info\.id\)/,
     'a background run keeps the dock closed while a foreground run activates its tab')
   assert.match(client, /if \(foreground\) \{\s*activeId = info\.id\s*opened = true/,

@@ -182,7 +182,7 @@ test('the marker is a plain strip button with the shared tight footprint and is 
 
 test('a single click opens the executions submenu through the shared context menu and toggles closed', () => {
   // The marker stops the row's own click (toggle fold / open) from firing.
-  assert.match(client, /className: 'wsm-topicIconBtn wsm-topicExecMarker'[\s\S]{0,500}event\.stopPropagation\(\)\n\s*event\.currentTarget\.focus\(\{ preventScroll: true \}\)/g,
+  assert.match(client, /className: 'wsm-topicIconBtn wsm-topicExecMarker'[\s\S]{0,800}event\.stopPropagation\(\)\n\s*event\.currentTarget\.focus\(\{ preventScroll: true \}\)/g,
     'the marker click never bubbles to the row')
   // The toggle is pre-bound to one opener and one target, and closes on a repeat.
   assert.match(client, /toggleExecutions: \(opener, target\) => \(point\) => \{[\s\S]{0,200}ctx\.contextMenus\.opener\.getSnapshot\(\) === opener\) \{\s*ctx\.contextMenus\.close\(\)/,
@@ -258,6 +258,6 @@ test('the "Run ▸" submenu lists executions as plain names with no per-row icon
   assert.doesNotMatch(client, /label: execution\.name,\s*icon: \{ key: 'workspace-magic\.run' \}/,
     'no execution child row pins the play glyph any more')
   // The parent row keeps its glyph: it is the one icon that labels the section.
-  assert.match(client, /id: 'run-execution',\s*label: t\('execMenu\.run'\),\s*icon: \{ key: 'workspace-magic\.run' \},\s*children: executionRunRows/,
+  assert.match(client, /id: 'run-execution',\s*label: t\('execMenu\.run'\),\s*icon: \{ key: 'workspace-magic\.run' \},[\s\S]{0,200}children: executionRunRows/,
     'the parent "Run ▸" row still carries the play glyph')
 })
