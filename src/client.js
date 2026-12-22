@@ -140,9 +140,9 @@ window.__ModuleLoader__.load({
     /** How often the view asks the Host for the latest committed event time of each Session. */
     const SESSION_ACTIVITY_POLL_MS = 5_000
     /**
-     * How often the view asks the Host which Workspaces live in a Git
-     * repository. The Host answers from its own TTL cache, so this poll is
-     * one cheap stat per unknown Workspace per round; a slower cadence than
+     * How often the view asks the Host which Workspaces and group directories
+     * root a Git repository. The Host answers from its own TTL cache, so this
+     * poll stats only unknown or stale directories; a slower cadence than
      * the activity poll is plenty for a fact that changes only when a `.git`
      * entry appears or disappears.
      */
@@ -326,6 +326,10 @@ window.__ModuleLoader__.load({
       'topic.workspaceGitDirty': '此工作区是 Git 仓库，有未提交的改动',
       'topic.workspaceGitUnpushed': '此工作区是 Git 仓库，有未推送的提交',
       'topic.workspaceGitDirtyUnpushed': '此工作区是 Git 仓库，有未提交的改动和未推送的提交',
+      'topic.groupGit': '此分组目录是 Git 仓库',
+      'topic.groupGitDirty': '此分组目录是 Git 仓库，有未提交的改动',
+      'topic.groupGitUnpushed': '此分组目录是 Git 仓库，有未推送的提交',
+      'topic.groupGitDirtyUnpushed': '此分组目录是 Git 仓库，有未提交的改动和未推送的提交',
       'topic.status.running': '运行中',
       'topic.status.unread': '未读',
       'topic.status.failed': '报错',
@@ -544,6 +548,10 @@ window.__ModuleLoader__.load({
       'topic.workspaceGitDirty': 'This workspace is a Git repository with uncommitted changes',
       'topic.workspaceGitUnpushed': 'This workspace is a Git repository with unpushed commits',
       'topic.workspaceGitDirtyUnpushed': 'This workspace is a Git repository with uncommitted changes and unpushed commits',
+      'topic.groupGit': 'This group directory is a Git repository',
+      'topic.groupGitDirty': 'This group directory is a Git repository with uncommitted changes',
+      'topic.groupGitUnpushed': 'This group directory is a Git repository with unpushed commits',
+      'topic.groupGitDirtyUnpushed': 'This group directory is a Git repository with uncommitted changes and unpushed commits',
       'topic.status.running': 'Running',
       'topic.status.unread': 'Unread',
       'topic.status.failed': 'Error',
@@ -733,8 +741,10 @@ window.__ModuleLoader__.load({
 .wsm-topicGitBadge{flex:none;width:14px;height:14px;display:inline-flex;align-items:center;justify-content:center;pointer-events:none}
 .wsm-topicGitBadge svg{width:14px;height:14px;color:var(--dsw-alias-label-tertiary)}
 .wsm-topicWorkspaceRow[data-current='true'] .wsm-topicGitBadge svg{color:var(--dsw-alias-state-business-primary)}
+.wsm-topicGroupRow[data-current='true'] .wsm-topicGitBadge svg{color:var(--dsw-alias-state-business-primary)}
 .wsm-topicGitBadge[data-git-warn='true'] svg,
-.wsm-topicWorkspaceRow[data-current='true'] .wsm-topicGitBadge[data-git-warn='true'] svg{color:var(--dsw-alias-state-warn-primary)}
+.wsm-topicWorkspaceRow[data-current='true'] .wsm-topicGitBadge[data-git-warn='true'] svg,
+.wsm-topicGroupRow[data-current='true'] .wsm-topicGitBadge[data-git-warn='true'] svg{color:var(--dsw-alias-state-warn-primary)}
 .wsm-topicArrow{transition:transform 150ms var(--ds-ease-in-out)}
 .wsm-topicArrowOpen{transform:rotate(90deg)}
 .wsm-topicWorkspaceRow .wsm-topicChevron{display:none}
@@ -804,6 +814,7 @@ window.__ModuleLoader__.load({
 @media (hover:hover){
   .wsm-topicGroupRow:hover .wsm-topicChevron{display:inline-flex}
   .wsm-topicGroupRow:hover .wsm-topicGroupIcon{display:none}
+  .wsm-topicGroupRow:hover .wsm-topicGitBadge{display:none}
 }
 .wsm-topicGroupName{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .wsm-topicSpacer{flex:none;width:14px}
@@ -913,6 +924,9 @@ window.__ModuleLoader__.load({
    the button rather than the button appearing. */
 .wsm-terminalLauncher{position:fixed;z-index:890;display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;padding:0;border:none;border-radius:var(--dsw-radius-sm);background:transparent;color:var(--dsw-alias-label-tertiary);cursor:pointer}
 @media (hover:hover){.wsm-terminalLauncher:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}}
+@media (hover:none){.wsm-terminalLauncher{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}}
+@media (pointer:coarse){.wsm-terminalLauncher::after{content:'';position:absolute;inset:-6px}}
+.wsm-terminalLauncher[data-touch='true']{width:40px;height:40px;border-radius:var(--dsw-radius-lg);background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary);box-shadow:0 0 0 0.5px var(--dsw-alias-border-l3)}
 .wsm-terminalLauncher[data-open='true']{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}
 .wsm-terminalLauncher[data-state='running']{color:var(--dsw-alias-state-success-primary)}
 .wsm-terminalLauncher[data-state='failed']{color:var(--dsw-alias-state-error-primary)}
@@ -930,11 +944,13 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
 .wsm-terminalDock{position:relative;box-sizing:border-box;display:flex;flex-direction:column;min-width:0;min-height:0;width:100%;border-top:0.5px solid var(--dsw-alias-border-l3);background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);font-size:13px;line-height:20px}
 .wsm-terminalDock[data-open='false']{display:none}
 .wsm-terminalResizer{flex:none;position:relative;width:100%;height:8px;padding:0;border:0;background:transparent;color:var(--dsw-alias-label-tertiary);cursor:row-resize;touch-action:none;user-select:none}
+@media (pointer:coarse){.wsm-terminalResizer{height:16px}}
 .wsm-terminalResizer::before{content:'';position:absolute;top:3px;left:50%;width:36px;height:2px;border-radius:1px;background:currentColor;transform:translateX(-50%);opacity:0.6}
 @media (hover:hover){.wsm-terminalResizer:hover::before{opacity:1;background:var(--dsw-alias-state-business-primary)}}
 .wsm-terminalResizer[data-dragging='true']::before{opacity:1;background:var(--dsw-alias-state-business-primary)}
 .wsm-terminalResizer:focus-visible{outline:var(--dsw-focus-ring-width,1px) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:-2px}
 .wsm-terminalHeader{flex:none;display:flex;align-items:center;gap:8px;min-width:0;height:36px;padding:0 8px 0 12px;border-bottom:0.5px solid var(--dsw-alias-border-l3);background:var(--dsw-alias-bg-base)}
+@media (pointer:coarse){.wsm-terminalHeader{height:42px;gap:6px;padding:0 6px 0 8px}.wsm-terminalIconBtn,.wsm-terminalNew{width:34px;height:34px}.wsm-terminalTab{height:32px;padding:0 2px 0 8px}.wsm-terminalTabLabel{max-width:120px}.wsm-terminalMinimize{height:32px}.wsm-terminalTabs{scrollbar-width:none}}
 .wsm-terminalBrand{flex:none;display:inline-flex;align-items:center;gap:6px;font-weight:500;color:var(--dsw-alias-label-primary);white-space:nowrap}
 .wsm-terminalTabs{flex:1 1 auto;display:flex;align-items:center;gap:4px;min-width:0;overflow-x:auto;scrollbar-width:thin}
 .wsm-terminalTabs::-webkit-scrollbar{height:6px}
@@ -962,6 +978,8 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
 .wsm-terminalScreen{width:100%;height:100%}
 .wsm-terminalNotice{position:absolute;top:12px;left:50%;transform:translateX(-50%);z-index:2;padding:2px 8px;border:0.5px solid #2a2a33;border-radius:var(--dsw-radius-sm);background:#101014;color:#8a8a96;font-size:11px;line-height:16px;pointer-events:none}
 .wsm-terminalPane .xterm{height:100%}
+.wsm-terminalPane .xterm{touch-action:none}
+@media (pointer:coarse){.wsm-terminalPane .xterm-helper-textarea{font-size:16px}}
 .wsm-terminalPane .xterm-viewport{background:#101014!important;scrollbar-color:#3a3a46 transparent}
 .wsm-terminalEmpty,.wsm-terminalLoading{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;color:#8a8a96;text-align:center;padding:24px}
 .wsm-terminalEmptyTitle{font-size:14px;line-height:20px;color:#b9b9c2}
@@ -1010,6 +1028,10 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
     const TERMINAL_FONT_SIZE = 13
     /** Per-terminal xterm scrollback; the Host keeps the authoritative tail. */
     const TERMINAL_SCROLLBACK = 2_000
+    /** On touch devices the dock takes most of a phone screen; a shorter xterm history keeps a full replay affordable. */
+    const TERMINAL_SCROLLBACK_TOUCH = 800
+    /** Largest slice handed to xterm in one `write()` on a phone; the parser is synchronous for a single call. */
+    const TERMINAL_REPLAY_SLICE = 8 * 1024
     /** Most UTF-16 code units one `terminal.write` operation accepts. */
     const TERMINAL_WRITE_LIMIT = 64 * 1024
     /** Launcher geometry, matching the shipped search button's 28px row. */
@@ -1017,14 +1039,129 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
     const TERMINAL_LAUNCHER_GAP = 4
     /** Frames to keep following a moving sidebar (drawer slide, width drag). */
     const TERMINAL_LAUNCHER_FOLLOW_FRAMES = 40
+    /**
+     * Frames the launcher keeps watching after DSH's shell reports an
+     * animation (`data-animating`) starts or ends. The drawer slide is 300ms
+     * (about 18 frames), and the shell marks only its own grid transition;
+     * the sliding sidebar sits on a transform, so a 40-frame follow that
+     * starts when the attribute first appears is not enough on slow phones.
+     */
+    const TERMINAL_LAUNCHER_ANIMATION_FRAMES = 48
     /** Width of the native sidebar workspace header's search button. */
     const TERMINAL_HEADER_BUTTON = 'button[aria-expanded]'
+    /**
+     * Time after the shell's last animation signal during which a phone's
+     * drawer is still expected to be sliding. Used only to gate the
+     * touch-device fallback, never the desktop measurement.
+     */
+    const TERMINAL_LAUNCHER_TOUCH_SETTLE_MS = 700
+    /** Touch-target size of the phone fallback launcher (below the header). */
+    const TERMINAL_LAUNCHER_TOUCH_SIZE = 40
+    /**
+     * Assigned by `apply`: closes an open phone sidebar drawer through the
+     * shell's own layout service. Kept as a shared closure because the
+     * launcher is defined before the context exists.
+     */
+    let closeSidebarDrawer = () => {}
+
+    /** Whether this browser is a touch-first phone or tablet (DSH's own LMS rule). */
+    function terminalLauncherTouchDevice() {
+      if (typeof window === 'undefined') return false
+      try {
+        if (typeof window.matchMedia === 'function') {
+          if (window.matchMedia('(hover: none)').matches) return true
+          if (window.matchMedia('(pointer: coarse)').matches) return true
+        }
+      } catch {
+        // A minimal test DOM has no media queries; fall through to the UA rule.
+      }
+      if (typeof navigator !== 'object' || navigator === null) return false
+      return /Android|iPhone|iPad|iPod/i.test(navigator.userAgent ?? '')
+        || (navigator.platform === 'MacIntel' && (navigator.maxTouchPoints ?? 0) > 1)
+    }
+
+    /**
+     * Where the phone fallback launcher sits: at the top-right of the centre
+     * column, just below the frame's chrome row. It is only rendered when the
+     * touch device has no measurable header search button, because a phone's
+     * sidebar is a closed drawer there — the header (and the launcher pinned
+     * beside its search button) is off screen, so the dock would otherwise be
+     * unreachable without a hardware keyboard. The offset reads the same
+     * header-height marks the shell uses; with none it starts at 44px.
+     */
+    function terminalLauncherTouchAnchor() {
+      const fallback = { left: 48, top: 44 }
+      const header = document.querySelector('[data-sidebar-workspace-header]')
+      const sideline = document.querySelector('[data-sidebar-opener]')
+      const row = sideline?.getBoundingClientRect?.()
+      if (header !== null) {
+        const rect = header.getBoundingClientRect()
+        if (rect.width > 0 && rect.height > 0 && rect.right > 0 && rect.left < (window.innerWidth ?? 390)) {
+          return {
+            left: Math.max(8, Math.round((window.innerWidth ?? 390) - TERMINAL_LAUNCHER_TOUCH_SIZE - 8)),
+            top: Math.max(8, Math.round(rect.top + (rect.height - TERMINAL_LAUNCHER_TOUCH_SIZE) / 2)),
+          }
+        }
+      }
+      const innerWidth = Number.isFinite(window.innerWidth) ? window.innerWidth : 390
+      const innerHeight = Number.isFinite(window.innerHeight) ? window.innerHeight : 844
+      // Sit just left of the conversation header's right-panel control when
+      // one is on screen in the top chrome: that row is outside the closed
+      // drawer, and its button is the nearest stable neighbour. The geometry
+      // matches the right-panel opener instead of guessing a corner.
+      const corner = document.querySelector('[data-sidebar-right-expand], [data-sidebar-right-toggle]')
+      let cornerRect = null
+      if (corner !== null) {
+        const rect = corner.getBoundingClientRect?.()
+        if (rect !== undefined && rect !== null && rect.width > 0 && rect.height > 0
+          && rect.left >= 0 && rect.right <= innerWidth
+          && rect.top >= 0 && rect.bottom <= innerHeight) cornerRect = rect
+      }
+      if (cornerRect !== null) {
+        return {
+          left: Math.max(8, Math.round(cornerRect.left - TERMINAL_LAUNCHER_TOUCH_SIZE - 8)),
+          top: Math.round(cornerRect.top + (cornerRect.height - TERMINAL_LAUNCHER_TOUCH_SIZE) / 2),
+        }
+      }
+      const left = Math.max(8, innerWidth - TERMINAL_LAUNCHER_TOUCH_SIZE - 8)
+      const openerBottom = row !== undefined && row !== null && row.width > 0 && row.height > 0
+        ? row.bottom
+        : null
+      // Below the native top chrome: the closed drawer still has the opener
+      // button there, and the fallback must not sit on top of it or of the
+      // right-panel opener on the opposite corner.
+      const top = openerBottom !== null
+        ? Math.max(fallback.top, Math.round(openerBottom + 8))
+        : Math.min(fallback.top, Math.max(8, innerHeight - TERMINAL_LAUNCHER_TOUCH_SIZE - 8))
+      return { left, top }
+    }
 
     /** Resolve the terminal font family the same way the shipped terminal does. */
     function terminalFontFamily(list) {
       return list === '' || typeof list !== 'string'
         ? TERMINAL_FONT_STACK
         : `${list}, ${TERMINAL_FONT_STACK}`
+    }
+
+    /**
+     * Hand one output tail to xterm in short slices. xterm parses a single
+     * `write()` call synchronously and only yields between calls, so feeding
+     * it a whole retained tail (up to 512 KB) in one call blocks the main
+     * thread for that whole parse on a phone. Slices never split a surrogate
+     * pair, and xterm's own write queue applies its 12ms frame budget between
+     * them.
+     */
+    function writeTerminalOutput(term, output) {
+      let offset = 0
+      while (offset < output.length) {
+        let end = Math.min(output.length, offset + TERMINAL_REPLAY_SLICE)
+        if (end < output.length) {
+          const last = output.charCodeAt(end - 1)
+          if (last >= 0xd800 && last <= 0xdbff) end -= 1
+        }
+        term.write(output.slice(offset, end))
+        offset = end
+      }
     }
 
     /**
@@ -1402,6 +1539,27 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
         }
       }
 
+      /**
+       * Ask a mounted subscription to replay the Host's retained tail from the
+       * start again. A phone keeps hidden tabs unrendered and pauses their
+       * xterm parsers; when one becomes visible its screen is rebuilt from the
+       * authoritative tail instead of replaying every byte ever produced.
+       */
+      const replay = (id) => {
+        const record = records.get(id)
+        if (record === undefined || disposed || !opened || record.subscribers.size === 0) return
+        record.cursor = 0
+        record.seeded = false
+        record.done = false
+        record.failures = 0
+        record.epoch += 1
+        if (record.timer !== null) {
+          clearTimeout(record.timer)
+          record.timer = null
+        }
+        kick(record)
+      }
+
       /** Show the dock, restoring Host terminals that predate this page. */
       const open = () => {
         if (opened && syncing !== null) return
@@ -1704,7 +1862,7 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
         order.length = 0
       }
 
-      return { store, open, minimize, activate, create, close, write, resize, subscribe, watchExit, watchSettled, dispose, hasSynced: () => online }
+      return { store, open, minimize, activate, create, close, write, resize, subscribe, replay, watchExit, watchSettled, dispose, hasSynced: () => online }
     }
 
     /**
@@ -1724,6 +1882,14 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
         let lastName = null
         let headerNode = null
         let buttonNode = null
+        let cornerNode = null
+        // Phones open the sidebar as a 300ms slide whose own column is
+        // transform-animated; the shell's grid animation attribute is not a
+        // reliable signal for it. Remember when the sidebar's own marks
+        // changed so a touch device keeps sampling while it settles, without
+        // polling forever.
+        let lastLayoutChangeAt = 0
+        const touchDevice = terminalLauncherTouchDevice()
         const resizeObserver = new ResizeObserver(() => { schedule() })
         const tick = () => {
           frame = 0
@@ -1770,8 +1936,10 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
               if (!expanded) {
                 const rect = button.getBoundingClientRect()
                 const headerRect = header.getBoundingClientRect()
+                const size = touchDevice ? TERMINAL_LAUNCHER_TOUCH_SIZE : TERMINAL_LAUNCHER_SIZE
                 const left = rect.left - TERMINAL_LAUNCHER_SIZE - TERMINAL_LAUNCHER_GAP
-                const top = rect.top + (rect.height - TERMINAL_LAUNCHER_SIZE) / 2
+                  - (size - TERMINAL_LAUNCHER_SIZE)
+                const top = rect.top + (rect.height - size) / 2
                 // The section label ("Workspaces"/"Sessions") is the header's
                 // first span; a long localized label must not sit under the
                 // launcher, so the free gap between them has to be wide enough.
@@ -1785,13 +1953,35 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
                 if (fullyVisible
                   && clearOfLabel
                   && left >= headerRect.left - 1
-                  && left + TERMINAL_LAUNCHER_SIZE <= headerRect.right + 1) {
-                  next = { left, top }
+                  && left + size <= headerRect.right + 1) {
+                  next = touchDevice ? { left, top, touch: true } : { left, top }
                 }
               }
             }
           }
-          const name = next === null ? 'none' : `${next.left}:${next.top}`
+          // On a phone the sidebar is a closed drawer: its header (and the
+          // search button) sits off screen, so the measured anchor is null.
+          // Give the touch device its own floating entry instead of leaving
+          // the dock unreachable. While the drawer is open the header slides
+          // into view (and this fallback would flash in and out), so wait for
+          // the measured position there. An expanded search field or a
+          // crowded label keeps its own measured "no launcher".
+          if (next === null && touchDevice
+            && document.querySelector('[data-sidebar-drawer]:not([data-sidebar-collapsed])') === null) {
+            const headerRect = header === null ? null : header.getBoundingClientRect()
+            const headerOffscreen = headerRect === null
+              || headerRect.width <= 0 || headerRect.height <= 0
+              || headerRect.right <= 0 || headerRect.left >= window.innerWidth
+            if (headerOffscreen) next = { ...terminalLauncherTouchAnchor(), touch: true }
+          }
+          const name = next === null ? 'none'
+            : `${next.left}:${next.top}${next.touch === true ? ':touch' : ''}`
+          const corner = document.querySelector('[data-sidebar-right-expand], [data-sidebar-right-toggle]')
+          if (corner !== cornerNode) {
+            if (cornerNode !== null) resizeObserver.unobserve(cornerNode)
+            cornerNode = corner
+            if (cornerNode !== null) resizeObserver.observe(cornerNode)
+          }
           if (name !== lastName) {
             const changed = lastName !== null
             lastName = name
@@ -1800,19 +1990,32 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
           } else if (follow > 0) {
             follow -= 1
           }
-          if (follow > 0) schedule()
+          if (follow > 0
+            || (touchDevice && lastLayoutChangeAt > 0
+              && Date.now() - lastLayoutChangeAt < TERMINAL_LAUNCHER_TOUCH_SETTLE_MS)) schedule()
         }
-        // The header node itself can be replaced when the Workspace view
-        // remounts; only a mutation that adds or removes a header matters.
+        // The header (or the conversation's right-panel control the touch
+        // fallback sits beside) can be replaced when views remount; only a
+        // mutation that adds or removes one of those anchors matters.
         const treeObserver = new MutationObserver((records) => {
           const affectsHeader = records.some(record => [...record.addedNodes, ...record.removedNodes]
             .some(node => node instanceof Element
               && (node.matches('[data-sidebar-workspace-header]')
-                || node.querySelector('[data-sidebar-workspace-header]') !== null)))
+                || node.matches('[data-sidebar-right-expand], [data-sidebar-right-toggle]')
+                || node.querySelector('[data-sidebar-workspace-header]') !== null
+                || node.querySelector('[data-sidebar-right-expand], [data-sidebar-right-toggle]') !== null)))
           if (affectsHeader) schedule()
         })
         treeObserver.observe(document.body, { childList: true, subtree: true })
-        const layoutObserver = new MutationObserver(schedule)
+        const layoutObserver = new MutationObserver((records) => {
+          if (records.some(record => record.attributeName === 'data-animating'
+            || record.attributeName === 'data-sidebar-drawer'
+            || record.attributeName === 'data-sidebar-collapsed')) {
+            lastLayoutChangeAt = Date.now()
+            if (touchDevice) follow = Math.max(follow, TERMINAL_LAUNCHER_ANIMATION_FRAMES)
+          }
+          schedule()
+        })
         layoutObserver.observe(document.body, {
           subtree: true,
           attributes: true,
@@ -1820,6 +2023,7 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
             'data-sidebar-collapsed',
             'data-sidebar-drawer',
             'data-sidebar-instant',
+            'data-animating',
             'data-dragging',
           ],
         })
@@ -1867,11 +2071,21 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
       const fitRef = useRef(null)
       const lastWriteErrorRef = useRef(0)
       const [truncated, setTruncated] = useState(false)
+      // A pane creates its xterm only the first time its tab is shown. A dock
+      // full of restored terminals would otherwise open every renderer and
+      // parse every retained tail before the phone can paint a frame; the
+      // pane element itself stays mounted, so tab links and layout survive.
+      const [ready, setReady] = useState(visible)
+      const staleRef = useRef(false)
       const latestRef = useRef({ visible, active })
       latestRef.current = { visible, active }
       // Initialized to the first values so a mount is never a transition.
       const wasActiveRef = useRef(active)
       const wasVisibleRef = useRef(visible)
+
+      useEffect(() => {
+        if (visible && !ready) setReady(true)
+      }, [visible, ready])
 
       const fitNow = () => {
         const term = termRef.current
@@ -1893,17 +2107,103 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
         void terminal.resize(tab.id, cols, rows)
       }
 
+      /**
+       * xterm's own touch recognizer only listens for document-level taps and
+       * drags when a target registers with it; no addon here registers the
+       * screen, so a finger drag selects text or scrolls the page instead of
+       * moving the terminal buffer. Give the terminal a touch scroll surface:
+       * a vertical swipe scrolls the buffer by lines, with a short momentum
+       * run; touching the screen still focuses the hidden textarea through
+       * xterm's mouse path.
+       */
+      const attachTouchScroll = (term, host) => {
+        let start = null
+        let momentum = 0
+        let raf = 0
+        const stopMomentum = () => {
+          momentum = 0
+          if (raf !== 0) {
+            cancelAnimationFrame(raf)
+            raf = 0
+          }
+        }
+        const runMomentum = () => {
+          raf = 0
+          if (momentum === 0) return
+          const lines = momentum
+          momentum *= 0.92
+          if (Math.abs(momentum) < 0.2) momentum = 0
+          term.scrollLines(Math.round(lines))
+          if (momentum !== 0) raf = requestAnimationFrame(runMomentum)
+        }
+        const onTouchStart = (event) => {
+          if (event.touches.length !== 1) {
+            start = null
+            stopMomentum()
+            return
+          }
+          const touch = event.touches[0]
+          start = { x: touch.clientX, y: touch.clientY, time: Date.now(), lastY: touch.clientY, moved: false }
+          stopMomentum()
+        }
+        const onTouchMove = (event) => {
+          if (start === null || event.touches.length !== 1) return
+          const touch = event.touches[0]
+          const dy = start.lastY - touch.clientY
+          const dx = Math.abs(touch.clientX - start.x)
+          if (Math.abs(dy) < 4 && !start.moved) return
+          if (dx > Math.abs(touch.clientY - start.y) && !start.moved) {
+            start = null
+            return
+          }
+          start.moved = true
+          start.lastY = touch.clientY
+          const cell = Math.max(1, term.options.fontSize * 1.25)
+          const lines = Math.round(dy / cell)
+          if (lines !== 0) {
+            term.scrollLines(lines)
+            const elapsed = Math.max(1, Date.now() - start.time)
+            momentum = (lines * cell) / elapsed * 16
+            start.time = Date.now()
+          }
+          if (event.cancelable) event.preventDefault()
+        }
+        const onTouchEnd = () => {
+          if (start === null) return
+          const moved = start.moved
+          start = null
+          if (moved && Math.abs(momentum) > 0.4) raf = requestAnimationFrame(runMomentum)
+        }
+        const onTouchCancel = () => {
+          start = null
+          stopMomentum()
+        }
+        host.addEventListener('touchstart', onTouchStart, { passive: true })
+        host.addEventListener('touchmove', onTouchMove, { passive: false })
+        host.addEventListener('touchend', onTouchEnd, { passive: true })
+        host.addEventListener('touchcancel', onTouchCancel, { passive: true })
+        return () => {
+          stopMomentum()
+          host.removeEventListener('touchstart', onTouchStart)
+          host.removeEventListener('touchmove', onTouchMove)
+          host.removeEventListener('touchend', onTouchEnd)
+          host.removeEventListener('touchcancel', onTouchCancel)
+        }
+      }
+
       useLayoutEffect(() => {
+        if (!ready) return undefined
         const host = hostRef.current
         if (host === null) return undefined
         const size = theme?.fontSizes?.terminal ?? TERMINAL_FONT_SIZE
         const family = terminalFontFamily(theme?.fontFamilies?.terminal ?? '')
+        const touch = terminalLauncherTouchDevice()
         const term = new chunk.Terminal({
           minimumContrastRatio: 4.5,
-          cursorBlink: true,
+          cursorBlink: !touch,
           fontSize: size,
           fontFamily: family,
-          scrollback: TERMINAL_SCROLLBACK,
+          scrollback: touch ? TERMINAL_SCROLLBACK_TOUCH : TERMINAL_SCROLLBACK,
         })
         const addon = new chunk.FitAddon()
         term.loadAddon(addon)
@@ -1922,10 +2222,12 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
             notify(t('terminal.writeError'))
           })
         })
+        const detachTouchScroll = attachTouchScroll(term, host)
         const observer = new ResizeObserver(() => { fitNow() })
         observer.observe(host)
         return () => {
           input?.dispose?.()
+          detachTouchScroll()
           observer.disconnect()
           termRef.current = null
           fitRef.current = null
@@ -1934,7 +2236,7 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
         // The chunk and terminal id are the instance's identity; theme and
         // title changes are applied by the effects below without re-creating it.
         // eslint-disable-next-line react-hooks/exhaustive-deps
-      }, [chunk, tab.id, terminal])
+      }, [chunk, tab.id, terminal, ready])
 
       useLayoutEffect(() => {
         const term = termRef.current
@@ -1953,18 +2255,33 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
         if (term === null) return
         term.options.disableStdin = tab.state !== 'running'
         if (visible) fitNow()
-      }, [visible, tab.state])
+      }, [visible, tab.state, ready])
+
+      // Hidden panes keep their subscription (so unread output is still
+      // noticed) but skip writing into xterm while off screen: nothing can see
+      // that parse work, and background output would only burn the phone's
+      // main thread. The next time the tab is shown, rebuild the screen from
+      // the Host's retained tail.
+      useEffect(() => {
+        if (!visible || !ready || !staleRef.current) return
+        staleRef.current = false
+        terminal.replay(tab.id)
+      }, [visible, ready, tab.id, terminal])
 
       useEffect(() => {
         if (chunk === null) return undefined
         return terminal.subscribe(tab.id, event => {
           const term = termRef.current
-          if (term === null) return
+          if (term === null || !latestRef.current.visible) {
+            staleRef.current = true
+            if (event.reset) setTruncated(event.truncated === true)
+            return
+          }
           if (event.reset) {
             term.reset()
             setTruncated(event.truncated === true)
           }
-          if (event.output !== '') term.write(event.output)
+          if (event.output !== '') writeTerminalOutput(term, event.output)
         })
       }, [chunk, tab.id, terminal])
 
@@ -1976,7 +2293,12 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
         wasActiveRef.current = active
         wasVisibleRef.current = visible
         if (visible && active && tab.state === 'running' && (autoFocus || activated || shown)) term.focus()
-      }, [visible, active, tab.state, chunk, autoFocus])
+        // Phones focus the helper textarea to open the virtual keyboard. On
+        // touch screens that keyboard would cover the very output the user
+        // just opened, and the viewport resize fights the panes' fit while
+        // they mount; leave focus to an explicit tap instead.
+        if (visible && (autoFocus || activated || shown) && terminalLauncherTouchDevice()) term.blur()
+      }, [visible, active, tab.state, chunk, autoFocus, ready])
 
       useEffect(() => {
         termRef.current?.textarea?.setAttribute('aria-label', tab.title)
@@ -2049,7 +2371,14 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
      * conversation usable while the panel is open.
      */
     function terminalDockMaxHeight() {
-      const viewport = window.innerHeight
+      // On a phone the on-screen keyboard shrinks only the visual viewport
+      // while `innerHeight` keeps the layout size, which would let the panel
+      // (and the terminal rows inside it) sit under the keyboard.
+      const visual = window.visualViewport
+      const visualHeight = visual && Number.isFinite(visual.height) ? visual.height : 0
+      const viewport = visualHeight > 0
+        ? Math.min(window.innerHeight, visualHeight)
+        : window.innerHeight
       if (!Number.isFinite(viewport) || viewport <= 0) return TERMINAL_DOCK_HEIGHT
       const room = Math.max(TERMINAL_DOCK_COLUMNS_MIN_ROOM, Math.round(viewport * TERMINAL_DOCK_COLUMNS_SHARE))
       return Math.max(TERMINAL_DOCK_MIN_HEIGHT, viewport - room)
@@ -2074,9 +2403,11 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
         window.addEventListener('resize', measure)
         const visual = window.visualViewport
         visual?.addEventListener('resize', measure)
+        visual?.addEventListener('scroll', measure)
         return () => {
           window.removeEventListener('resize', measure)
           visual?.removeEventListener('resize', measure)
+          visual?.removeEventListener('scroll', measure)
         }
       }, [open])
       const resize = useCallback((wanted) => {
@@ -2168,6 +2499,7 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
         ref: launcherRef,
         'data-state': launcherState ?? undefined,
         'data-open': open ? 'true' : 'false',
+        'data-touch': anchor.touch === true ? 'true' : undefined,
         'aria-label': launcherLabel,
         title: launcherLabel,
         'aria-keyshortcuts': 'Control+Shift+M Meta+Shift+M',
@@ -2211,6 +2543,13 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
       const theme = getTheme(value => value)
       const dockRef = useRef(null)
       const { height, max, resize } = useTerminalDockHeight(open)
+      // The phone sidebar is a modal drawer: while it is open, the dock's
+      // seat is `inert`, so a terminal opened from it would be unusable until
+      // the drawer closes. Close the drawer through the shell's own layout
+      // action as soon as the dock opens, whichever surface opened it.
+      useEffect(() => {
+        if (open) closeSidebarDrawer()
+      }, [open])
       const heightRef = useRef(height)
       heightRef.current = height
       const [dragging, setDragging] = useState(false)
@@ -4536,11 +4875,11 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
       ])
     }
 
-    function gitBadgeLabel(state, t) {
-      if (state.dirty && state.unpushed) return t('topic.workspaceGitDirtyUnpushed')
-      if (state.dirty) return t('topic.workspaceGitDirty')
-      if (state.unpushed) return t('topic.workspaceGitUnpushed')
-      return t('topic.workspaceGit')
+    function gitBadgeLabel(state, t, subject = 'workspace') {
+      if (state.dirty && state.unpushed) return t(`topic.${subject}GitDirtyUnpushed`)
+      if (state.dirty) return t(`topic.${subject}GitDirty`)
+      if (state.unpushed) return t(`topic.${subject}GitUnpushed`)
+      return t(`topic.${subject}Git`)
     }
 
     /**
@@ -4794,6 +5133,7 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
               'data-git-warn': gitState.clean ? undefined : 'true',
               role: 'img',
               'aria-label': gitState.label,
+              title: gitState.label,
               'data-git-dirty': gitState.dirty ? 'true' : undefined,
               'data-git-unpushed': gitState.unpushed ? 'true' : undefined,
             }, h(GitRepoLogo, { size: 14 })),
@@ -4967,14 +5307,15 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
      * layer logo carries the subtree's strongest badge at its top-right. When
      * the group owns executions, the logo's top layer is solid and the hover
      * strip carries an execution marker; a single click opens the group's
-     * executions submenu.
+     * executions submenu. A configured directory that roots its own Git
+     * repository carries the same trailing status badge as a Workspace row.
      */
     function TopicGroupRow({
       group, expanded, containsCurrent, indicator, dropActive, dropPosition, dragging,
       onToggle, onNewSession, onDragStart, onDragEnd,
       onDragOverTarget, onDropSession, onDragOverGroup, onDropGroup, onDragLeave,
       getTriggerProps, menuOpener, useOpener,
-      executions, executionsDegraded, executionsMenuOpener, onRunExecutions, t,
+      executions, executionsDegraded, executionsMenuOpener, onRunExecutions, gitState, t,
     }) {
       const menuOpen = typeof useOpener === 'function'
         ? useOpener(opener => opener === menuOpener)
@@ -5119,6 +5460,18 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
         })),
         h('span', { key: 'name', className: 'wsm-topicGroupName' }, group.name),
         h('span', { key: 'actions', className: 'wsm-topicGroupActions' }, actions),
+        gitState === undefined
+          ? null
+          : h('span', {
+              key: 'git',
+              className: 'wsm-topicGitBadge',
+              'data-git-warn': gitState.clean ? undefined : 'true',
+              role: 'img',
+              'aria-label': gitState.label,
+              title: gitState.label,
+              'data-git-dirty': gitState.dirty ? 'true' : undefined,
+              'data-git-unpushed': gitState.unpushed ? 'true' : undefined,
+            }, h(GitRepoLogo, { size: 14 })),
       ])
     }
 
@@ -5311,12 +5664,14 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
       /** sessionId → first local view of an unread delivery; display only. */
       const [sessionViewTimes, setSessionViewTimes] = useState({})
       /**
-       * Host-reported Git state per Workspace id: `git` marks a repository,
+       * Host-reported Git state per Workspace and per configured group id:
+       * `git` marks a repository,
        * `dirty` marks uncommitted work, `unpushed` marks commits not yet
        * pushed. The badge is blue while clean and yellow while either flag is
        * set. Each Set changes by identity only, so an unchanged poll is free.
        */
-      const [gitWorkspaces, setGitWorkspaces] = useState(() => ({ git: new Set(), dirty: new Set(), unpushed: new Set() }))
+      const [gitWorkspaces, setGitWorkspaces] = useState(() => ({ git: new Set(), dirty: new Set(), unpushed: new Set(),
+        groups: { git: new Set(), dirty: new Set(), unpushed: new Set() } }))
       const sessionActivityCancelledRef = useRef(false)
       const sessionActivityInflightRef = useRef(new Map())
       const sessionDeliveryViewedRef = useRef(new Set())
@@ -5565,12 +5920,10 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
       useEffect(() => () => {
         sessionActivityCancelledRef.current = true
       }, [])
-      // Ask the Host which Workspaces root a Git repository, on its own slower
-      // poll: the answer is one stat per unknown Workspace per round behind a
-      // Host cache, and the fact moves only when a `.git` entry appears or is
-      // deleted. An older Host without that operation simply leaves every
-      // folder unmarked (the catch below). The request is skipped entirely
-      // while no Workspace is registered, so an empty sidebar never polls.
+      // Ask the Host which Workspaces and group directories root a Git
+      // repository, on one slower poll behind the Host cache. A group without
+      // a configured directory is never probed. An older Host without this
+      // operation simply leaves the existing marks (the catch below).
       const liveWorkspaceIds = useMemo(
         () => workspaceItems.map(workspace => workspace.workspaceId),
         [workspaceItems],
@@ -5578,23 +5931,41 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
       const liveWorkspaceIdsKey = liveWorkspaceIds.join('\n')
       const liveWorkspaceIdsRef = useRef(liveWorkspaceIds)
       liveWorkspaceIdsRef.current = liveWorkspaceIds
+      const liveGroupIds = useMemo(
+        () => groupsState.groups
+          .filter(group => typeof group.directory === 'string' && group.directory.trim() !== '')
+          .map(group => group.id),
+        [groupsState.groups],
+      )
+      const liveGroupIdsKey = liveGroupIds.join('\n')
+      const liveGroupIdsRef = useRef(liveGroupIds)
+      liveGroupIdsRef.current = liveGroupIds
       useEffect(() => {
         let cancelled = false
         const refreshGitWorkspaces = async () => {
           const workspaceIds = liveWorkspaceIdsRef.current
-          if (workspaceIds.length === 0) return
+          const groupIds = liveGroupIdsRef.current
+          if (workspaceIds.length === 0 && groupIds.length === 0) return
           try {
-            const value = await call('gitWorkspaces', { workspaceIds })
+            const value = await call('gitWorkspaces', { workspaceIds, groupIds })
             if (cancelled || value === null || typeof value !== 'object') return
+            const groups = value.groups
             const next = {
               git: new Set(Array.isArray(value.git) ? value.git : []),
               dirty: new Set(Array.isArray(value.dirty) ? value.dirty : []),
               unpushed: new Set(Array.isArray(value.unpushed) ? value.unpushed : []),
+              groups: {
+                git: new Set(Array.isArray(groups?.git) ? groups.git : []),
+                dirty: new Set(Array.isArray(groups?.dirty) ? groups.dirty : []),
+                unpushed: new Set(Array.isArray(groups?.unpushed) ? groups.unpushed : []),
+              },
             }
             setGitWorkspaces(previous => {
-              // Same membership in all three sets means no state change at all.
+              // Same membership in all six sets means no state change at all.
               const same = (left, right) => left.size === right.size && [...right].every(id => left.has(id))
-              if (same(previous.git, next.git) && same(previous.dirty, next.dirty) && same(previous.unpushed, next.unpushed)) {
+              if (same(previous.git, next.git) && same(previous.dirty, next.dirty) && same(previous.unpushed, next.unpushed)
+                && same(previous.groups.git, next.groups.git) && same(previous.groups.dirty, next.groups.dirty)
+                && same(previous.groups.unpushed, next.groups.unpushed)) {
                 return previous
               }
               return next
@@ -5610,7 +5981,7 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
           cancelled = true
           window.clearInterval(timer)
         }
-      }, [liveWorkspaceIdsKey])
+      }, [liveWorkspaceIdsKey, liveGroupIdsKey])
       /** Persist the first view of one unread AI delivery, then re-read it. */
       const refreshSessionOnInspect = useCallback(async (sessionId) => {
         if (sessionId === undefined || byId[sessionId]?.blank === true) return
@@ -6202,6 +6573,16 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
               value: { groupId: group.id, workspaceId: group.workspaceId },
             }),
             useOpener: menuFacts.useOpener,
+            gitState: gitWorkspaces.groups.git.has(group.id)
+              ? (() => {
+                  const state = {
+                    clean: !gitWorkspaces.groups.dirty.has(group.id) && !gitWorkspaces.groups.unpushed.has(group.id),
+                    dirty: gitWorkspaces.groups.dirty.has(group.id),
+                    unpushed: gitWorkspaces.groups.unpushed.has(group.id),
+                  }
+                  return { ...state, label: gitBadgeLabel(state, t, 'group') }
+                })()
+              : undefined,
             t,
           }),
           expanded ? h('div', { key: 'body', className: 'wsm-topicGroupBody', role: 'group' }, [
@@ -6356,6 +6737,14 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
       apply(ctx) {
         ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'workspace-magic: dictionaries')
         const t = ctx.locale.bind(NS)
+        // A phone's open sidebar is a modal drawer; opening the dock from it
+        // closes the drawer through the shell's own toggle so the dock's seat
+        // is no longer inert. Without the layout service (tests, minimal
+        // hosts) this is a no-op.
+        closeSidebarDrawer = () => {
+          if (document.querySelector('[data-sidebar-drawer]:not([data-sidebar-collapsed])') === null) return
+          ctx.get('layout')?.toggleSidebar?.()
+        }
         const groups = createGroupsSource()
         // Abnormal-termination marks live in their own store: the topic view
         // subscribes to it and the Host answers feed it. Without this instance

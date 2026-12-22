@@ -1016,7 +1016,9 @@ test('a failed read is reported until the next read succeeds', async () => {
 })
 
 /** Run the launcher anchor hook against a minimal fake of the native header. */
-function launcherAnchorWorld({ labelWidth = 0, expanded = false } = {}) {
+function launcherAnchorWorld({
+  labelWidth = 0, expanded = false, touch = false, offscreen = false,
+} = {}) {
   const rect = (left, top, width, height) => ({ left, top, right: left + width, bottom: top + height, width, height })
   const button = {
     getBoundingClientRect: () => rect(200, 20, 28, 28),
@@ -1025,9 +1027,11 @@ function launcherAnchorWorld({ labelWidth = 0, expanded = false } = {}) {
   const input = { tabIndex: expanded ? 0 : -1, parentElement: { querySelector: () => button } }
   const label = { getBoundingClientRect: () => rect(12, 20, labelWidth, 20) }
   const header = {
-    getBoundingClientRect: () => rect(0, 12, 280, 44),
+    getBoundingClientRect: () => (offscreen ? rect(-280, 232, 268, 36) : rect(0, 12, 280, 44)),
     querySelector: (selector) => (selector === 'input[type="text"]' ? input : selector === ':scope > span' ? label : null),
   }
+  const corner = { getBoundingClientRect: () => rect(1100, 11, 28, 28) }
+  const opener = { getBoundingClientRect: () => rect(12, 11, 28, 28) }
   const observed = { resize: [], mutation: [], listeners: [] }
   class FakeResizeObserver { observe(target) { observed.resize.push(target) } unobserve() {} disconnect() { observed.resize.push('disconnect') } }
   class FakeMutationObserver {
@@ -1037,20 +1041,34 @@ function launcherAnchorWorld({ labelWidth = 0, expanded = false } = {}) {
   }
   const anchors = []
   const cleanups = []
-  const constants = ['TERMINAL_LAUNCHER_SIZE', 'TERMINAL_LAUNCHER_GAP', 'TERMINAL_LAUNCHER_FOLLOW_FRAMES', 'TERMINAL_HEADER_BUTTON']
+  const constants = [
+    'TERMINAL_LAUNCHER_SIZE', 'TERMINAL_LAUNCHER_GAP', 'TERMINAL_LAUNCHER_FOLLOW_FRAMES',
+    'TERMINAL_LAUNCHER_ANIMATION_FRAMES', 'TERMINAL_LAUNCHER_TOUCH_SETTLE_MS', 'TERMINAL_HEADER_BUTTON',
+    'TERMINAL_LAUNCHER_TOUCH_SIZE',
+  ]
     .map(name => client.match(new RegExp(`^    const ${name} = .*$`, 'm'))[0])
   const world = vm.runInNewContext(
-    `${constants.join('\n')}\n${bundleFunction('useTerminalLauncherAnchor')}\n({ useTerminalLauncherAnchor })`,
+    `${constants.join('\n')}\n${bundleFunction('terminalLauncherTouchDevice')}\n${bundleFunction('terminalLauncherTouchAnchor')}\n${bundleFunction('useTerminalLauncherAnchor')}\n({ useTerminalLauncherAnchor })`,
     {
       useState: initial => [initial, value => { anchors.push(value) }],
       useEffect: effect => { cleanups.push(effect()) },
       ResizeObserver: FakeResizeObserver,
       MutationObserver: FakeMutationObserver,
       Element: class {},
-      document: { body: {}, querySelector: () => header },
+      document: {
+        body: {},
+        querySelector: (selector) => {
+          if (selector === '[data-sidebar-workspace-header]') return offscreen ? header : header
+          if (selector === '[data-sidebar-right-expand], [data-sidebar-right-toggle]') return touch ? corner : null
+          if (selector === '[data-sidebar-opener]') return touch ? opener : null
+          if (selector === '[data-sidebar-drawer]:not([data-sidebar-collapsed])') return null
+          return null
+        },
+      },
       window: {
         innerWidth: 1200,
         innerHeight: 800,
+        matchMedia: () => ({ matches: touch }),
         requestAnimationFrame: () => 1,
         cancelAnimationFrame() {},
         addEventListener: (type, handler) => { observed.listeners.push([type, handler]) },
@@ -1094,6 +1112,94 @@ test('the launcher hides while the search field is expanded or the label leaves 
   const roomy = launcherAnchorWorld({ labelWidth: 100 })
   roomy.world.useTerminalLauncherAnchor(true)
   assert.equal(roomy.anchors[0].left, 168, 'a label that ends before the launcher leaves it visible')
+})
+
+test('mobile: the phone launcher tracks the drawer and falls back beside the conversation corner', () => {
+  assert.match(client, /@media \(hover:none\)\{\.wsm-terminalLauncher\{background:/,
+    'the launcher shows a visible surface on touch devices with no hover')
+  assert.match(client, /@media \(pointer:coarse\)\{\.wsm-terminalLauncher::after\{content:'';position:absolute;inset:-6px\}\}/,
+    'the touch target grows past the 28px visual box')
+  assert.match(client, /\.wsm-terminalLauncher\[data-touch='true'\]\{width:40px;height:40px;/,
+    'the phone fallback is a 40px touch target')
+  assert.match(client, /document\.querySelector\('\[data-sidebar-right-expand\], \[data-sidebar-right-toggle\]'\)/,
+    'the phone fallback sits beside the conversation header right-panel control')
+  assert.match(client, /if \(next === null && touchDevice\s*\n\s*&& document\.querySelector\('\[data-sidebar-drawer\]:not\(\[data-sidebar-collapsed\]\)'\) === null\)/,
+    'the fallback waits while an open drawer is sliding in')
+  assert.match(client, /if \(open\) closeSidebarDrawer\(\)/,
+    'opening the dock closes an open phone drawer so the dock seat is no longer inert')
+  assert.match(client, /ctx\.get\('layout'\)\?\.toggleSidebar\?\.\(\)/,
+    'the drawer closes through the shell layout service, optional for minimal hosts')
+  assert.match(client, /if \(headerOffscreen\) next = \{ \.\.\.terminalLauncherTouchAnchor\(\), touch: true \}/,
+    'the fallback only appears when the sidebar header is truly off screen')
+
+  const drawer = launcherAnchorWorld({ touch: true, offscreen: true })
+  drawer.world.useTerminalLauncherAnchor(true)
+  const anchor = drawer.anchors[0]
+  assert.equal(anchor.touch, true, 'a touch device gets the larger launcher')
+  assert.equal(anchor.left, 1100 - 40 - 8, 'it sits left of the conversation right-panel control')
+  assert.equal(anchor.top, 11 + (28 - 40) / 2, 'vertically centered on that control')
+  for (const cleanup of drawer.cleanups) cleanup?.()
+})
+
+test('mobile: xterm gets a touch scroll surface, a smaller history, and sliced replays', () => {
+  assert.match(client, /const TERMINAL_SCROLLBACK_TOUCH = 800/,
+    'touch devices keep a shorter xterm scrollback than the 2000-line desktop value')
+  assert.match(client, /const TERMINAL_REPLAY_SLICE = 8 \* 1024/,
+    'one replay slice stays small enough not to block a phone frame')
+  assert.match(client, /const touch = terminalLauncherTouchDevice\(\)\s*\n\s*const term = new chunk\.Terminal\(\{[\s\S]*?scrollback: touch \? TERMINAL_SCROLLBACK_TOUCH : TERMINAL_SCROLLBACK,/,
+    'the pane picks its scrollback from the touch probe')
+  assert.match(client, /const detachTouchScroll = attachTouchScroll\(term, host\)[\s\S]*?detachTouchScroll\(\)/,
+    'every pane removes its touch listeners with the xterm instance')
+  assert.match(client, /host\.addEventListener\('touchmove', onTouchMove, \{ passive: false \}\)/,
+    'the swipe handler can cancel the native scroll it replaces')
+  assert.match(client, /term\.scrollLines\(Math\.round\(lines\)\)/,
+    'a finger swipe moves the terminal buffer')
+  assert.match(client, /if \(event\.output !== ''\) writeTerminalOutput\(term, event\.output\)/,
+    'normal output goes through the same sliced writer')
+  assert.match(client, /if \(event\.output !== ''\) writeTerminalOutput|const writeTerminalOutput = \(term, output\) =>/,
+    'replays and live output share one writer')
+  assert.match(client, /if \(term === null \|\| !latestRef\.current\.visible\) \{\s*staleRef\.current = true/,
+    'hidden tabs ignore output and mark their screen stale')
+  assert.match(client, /if \(!visible \|\| !ready \|\| !staleRef\.current\) return[\s\S]*?terminal\.replay\(tab\.id\)/,
+    'showing a stale tab rebuilds it from the Host tail')
+  assert.match(client, /const \[ready, setReady\] = useState\(visible\)/,
+    'a hidden tab does not create its xterm on mount')
+  assert.match(client, /\.wsm-terminalPane \.xterm\{touch-action:none\}/,
+    'the xterm surface owns the touch gesture')
+  assert.match(client, /@media \(pointer:coarse\)\{\.wsm-terminalPane \.xterm-helper-textarea\{font-size:16px\}\}/,
+    'the hidden textarea stays 16px so iOS does not zoom to focus it')
+  assert.match(client, /@media \(pointer:coarse\)\{\.wsm-terminalHeader\{height:42px;/, 'the touch header grows its controls')
+  assert.match(client, /@media \(pointer:coarse\)\{\.wsm-terminalResizer\{height:16px\}\}/, 'the touch resize handle is taller')
+
+  const constants = ['TERMINAL_REPLAY_SLICE'].map(name => client.match(new RegExp(`^    const ${name} = .*$`, 'm'))[0])
+  const world = vm.runInNewContext(
+    `${constants.join('\n')}\n${bundleFunction('writeTerminalOutput')}\n({ writeTerminalOutput })`,
+  )
+  const chunks = []
+  const term = { write: text => chunks.push(text) }
+  const text = `${'a'.repeat(20_000)}😀${'b'.repeat(5_000)}`
+  world.writeTerminalOutput(term, text)
+  assert.ok(chunks.length > 1, 'a large tail arrives in several writes')
+  assert.ok(chunks.every(chunk => chunk.length <= 8 * 1024), 'no slice exceeds the replay limit')
+  assert.equal(chunks.join(''), text, 'the slices concatenate to the original output')
+  assert.ok(chunks.every(chunk => {
+    const first = chunk.charCodeAt(0)
+    return first < 0xdc00 || first > 0xdfff
+  }), 'no slice starts with a lone low surrogate')
+})
+
+test('mobile: the dock ceiling follows the visual viewport so the keyboard cannot cover the terminal', () => {
+  const constants = ['TERMINAL_DOCK_HEIGHT', 'TERMINAL_DOCK_MIN_HEIGHT', 'TERMINAL_DOCK_COLUMNS_SHARE', 'TERMINAL_DOCK_COLUMNS_MIN_ROOM', 'TERMINAL_HEIGHT_KEY']
+    .map(name => client.match(new RegExp(`^    const ${name} = .*$`, 'm'))[0])
+  const world = (innerHeight, visualHeight) => vm.runInNewContext(
+    `${constants.join('\n')}\n${bundleFunction('terminalDockMaxHeight')}\n({ terminalDockMaxHeight })`,
+    { window: { innerHeight, visualViewport: visualHeight === null ? null : { height: visualHeight } } },
+  ).terminalDockMaxHeight()
+  assert.equal(world(800, null), 560, 'without a visual viewport the window height decides')
+  assert.equal(world(800, 500), 500 - 240, 'a keyboard-shrunk visual viewport is the ceiling')
+  assert.equal(world(800, 900), 560, 'the visual viewport never exceeds the layout window')
+  assert.match(client, /visual\?\.addEventListener\('scroll', measure\)/,
+    'visual viewport scrolling also re-measures the ceiling')
 })
 
 test('the whole browser module applies and registers both terminal surfaces without a DOM', async () => {

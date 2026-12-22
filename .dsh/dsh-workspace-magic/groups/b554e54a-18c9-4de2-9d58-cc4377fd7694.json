@@ -1,0 +1,13 @@
+{
+  "id": "b554e54a-18c9-4de2-9d58-cc4377fd7694",
+
+  "name": "git状态显示",
+
+  "prompt": "git状态显示功能",
+
+  "directory": "",
+
+  "createdAt": 1797909566071,
+
+  "order": 8192
+}

@@ -1152,10 +1152,11 @@ async function serve(store, request, context) {
   if (body.op === 'dismissInterrupted') {
     return serveDismissInterrupted(body, context)
   }
-  // The git marks answer the browser's own poll without reading or publishing
-  // the group document, like the session-activity answer it rides beside.
+  // The git marks answer the browser's own poll without publishing the group
+  // document. A group-directory probe reads the groups, but a store failure
+  // degrades only those marks and never hides the Workspace marks.
   if (body.op === 'gitWorkspaces') {
-    return serveGitWorkspaces(body, context)
+    return serveGitWorkspaces(body, context, store)
   }
   const operation = OPERATIONS[body.op]
   if (operation === undefined) {
@@ -1483,11 +1484,11 @@ export async function readGitStatus(path) {
 
 /** How long a git answer may be reused before the next request re-probes. */
 const GIT_PROBE_TTL_MS = 10_000
-/** Most Workspaces one git answer may probe; the rest stay unmarked until the next round. */
+/** Most rows one git answer may probe; the rest stay unmarked until the next round. */
 const GIT_PROBE_LIMIT = 200
 
 /**
- * A small time-to-better cache over one Workspace's Git state: the answer
+ * A small time-to-better cache over one directory-backed row's Git state: the answer
  * lives GIT_PROBE_TTL_MS, so a repo created, dirtied or pushed a moment ago
  * is picked up on the poll after the next without a probe per request.
  * Failures are not cached — a transient hiccup retries at once.
@@ -1497,12 +1498,12 @@ export function createGitWorkspacesProbe() {
   const cache = new Map()
   const EMPTY = { git: false, dirty: false, unpushed: false }
   return {
-    /** The fresh cached state of one Workspace, or an all-false state while it awaits the probe below. */
+    /** The fresh cached state of one row, or an all-false state while it awaits the probe below. */
     cached(id) {
       const hit = cache.get(id)
       return hit !== undefined && hit.expires > Date.now() ? hit.value : EMPTY
     },
-    /** Probe every unknown or stale Workspace, oldest expiry first, within the per-round budget. */
+    /** Probe every unknown or stale row, oldest expiry first, within the per-round budget. */
     async refresh(paths) {
       const now = Date.now()
       const due = paths.filter((entry) => {
@@ -1523,37 +1524,90 @@ export function createGitWorkspacesProbe() {
 }
 
 /**
- * Answer which Workspaces live in a Git repository, and which of those have
- * uncommitted work or unpushed commits. Deliberately separate from the group
- * document — like the session-activity answer, the browser refreshes it on
- * its own poll and the response never reads or publishes groups. Unknown ids
- * are simply absent, so an older browser half that asks for a Workspace
- * registered after this answer keeps its unmarked folder.
- * @param {object} body - POSTed body naming `gitWorkspaces` and `workspaceIds`.
- * @param {object} context - Host context holding the git probe and the registry accessor.
- * @returns {Promise<Response>} the JSON answer `{ git: string[], dirty: string[], unpushed: string[] }`.
+ * Resolve a group's stored directory exactly like its directory picker: a
+ * relative path belongs to its Workspace, `~` belongs to the local home, and
+ * an absolute path stays outside that Workspace. An empty value is not a
+ * directory request, even though an explicitly stored `.` means the root.
+ * @param {unknown} directory - stored group directory.
+ * @param {string | undefined} workspacePath - absolute Workspace directory.
+ * @param {string} [home] - local home, injectable for tests.
+ * @returns {string | undefined} absolute directory to probe, when resolvable.
  */
-async function serveGitWorkspaces(body, context) {
-  const requested = Array.isArray(body.workspaceIds) ? body.workspaceIds : []
-  const ids = [...new Set(requested.filter(id => typeof id === 'string' && id !== ''))].slice(0, 2000)
+export function resolveGroupDirectory(directory, workspacePath, home = homedir()) {
+  if (typeof directory !== 'string') return undefined
+  const target = directory.trim()
+  if (target === '') return undefined
+  if (target === '~') return resolve(home)
+  if (target.startsWith('~/') || target.startsWith('~\\')) return resolve(home, target.slice(2))
+  if (isAbsolute(target)) return resolve(target)
+  // Preserve the existing picker's non-posix behavior: a typed Windows path
+  // must not become a Workspace child merely because the Host runs elsewhere.
+  if (/^[A-Za-z]:[\\/]/.test(target) || target.startsWith('\\\\')) return undefined
+  if (typeof workspacePath !== 'string' || !isAbsolute(workspacePath)) return undefined
+  return resolve(workspacePath, target)
+}
+
+/**
+ * Answer which Workspaces and explicitly configured group directories root a
+ * Git repository, and which have uncommitted work or unpushed commits. A
+ * subdirectory merely contained by a parent repository stays unmarked: the
+ * probe intentionally requires its own `.git` entry. Unknown ids are absent.
+ * The group document is read for this operation but never published here; if
+ * it cannot be read, Workspace marks still answer and only group marks are
+ * empty for this round.
+ * @param {object} body - POSTed body naming `gitWorkspaces`, `workspaceIds` and `groupIds`.
+ * @param {object} context - Host context holding the git probe and the registry accessor.
+ * @param {WorkspaceStore} store - durable group document, used only for requested group ids.
+ * @returns {Promise<Response>} Workspace id lists plus the same lists under `groups`.
+ */
+async function serveGitWorkspaces(body, context, store) {
+  const idsOf = value => [...new Set((Array.isArray(value) ? value : [])
+    .filter(id => typeof id === 'string' && id !== ''))].slice(0, 2000)
+  const ids = idsOf(body.workspaceIds)
+  const groupIds = idsOf(body.groupIds)
   const paths = []
   for (const id of ids) {
     const path = context.workspacePath?.(id)
     if (typeof path !== 'string' || path === '' || !isAbsolute(path)) continue
-    paths.push({ id, path })
+    paths.push({ key: `workspace:${id}`, id, path, kind: 'workspace' })
   }
-  await context.gitProbe?.refresh(paths)
+  let groups = []
+  if (groupIds.length > 0) {
+    try {
+      const document = await store.read()
+      groups = Array.isArray(document.groups) ? document.groups : []
+    } catch (error) {
+      context.logger?.warn('workspace-magic: reading group directories for git marks failed', error)
+    }
+  }
+  const requestedGroups = new Set(groupIds)
+  for (const group of groups) {
+    if (!requestedGroups.has(group.id)) continue
+    const path = resolveGroupDirectory(group.directory, context.workspacePath?.(group.workspaceId))
+    if (path === undefined) continue
+    paths.push({ key: `group:${group.id}`, id: group.id, path, kind: 'group' })
+  }
+  await context.gitProbe?.refresh(paths.map(({ key, path }) => ({ id: key, path })))
   const git = []
   const dirty = []
   const unpushed = []
+  const groupGit = []
+  const groupDirty = []
+  const groupUnpushed = []
   for (const entry of paths) {
-    const state = context.gitProbe?.cached(entry.id)
+    const state = context.gitProbe?.cached(entry.key)
     if (state?.git !== true) continue
-    git.push(entry.id)
-    if (state.dirty) dirty.push(entry.id)
-    if (state.unpushed) unpushed.push(entry.id)
+    const target = entry.kind === 'group'
+      ? { git: groupGit, dirty: groupDirty, unpushed: groupUnpushed }
+      : { git, dirty, unpushed }
+    target.git.push(entry.id)
+    if (state.dirty) target.dirty.push(entry.id)
+    if (state.unpushed) target.unpushed.push(entry.id)
   }
-  return json({ ok: true, value: { git, dirty, unpushed } })
+  return json({ ok: true, value: {
+    git, dirty, unpushed,
+    groups: { git: groupGit, dirty: groupDirty, unpushed: groupUnpushed },
+  } })
 }
 
 /**
@@ -1580,6 +1634,7 @@ export function apply(ctx) {
   /** The one load of the acknowledgement document; every mark answer awaits it. */
   let interruptedLoad
   const hostContext = {
+    logger: ctx.logger,
     sessionActivity: () => sessionActivity,
     interruptedTracker: () => interrupted,
     /** Small TTL cache behind the git marks the browser polls. */

@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { execFileSync } from 'node:child_process'
 import test from 'node:test'
 import vm from 'node:vm'
-import { apply, createGitWorkspacesProbe, isGitRepository, readGitStatus } from '../src/index.js'
+import { apply, createGitWorkspacesProbe, isGitRepository, readGitStatus, resolveGroupDirectory } from '../src/index.js'
 
 // The workspace row's Git mark is answered by the Host: one stat of the
 // folder's `.git` entry per Workspace, cached for a few seconds, served on
@@ -50,6 +50,19 @@ async function post(route, body) {
   return { status: response.status, body: await response.json() }
 }
 
+/** Isolate every route test's local store from the actual DSH profile. */
+function localHome(root) {
+  const previous = { HOME: process.env.HOME, DSH_HOME: process.env.DSH_HOME }
+  process.env.HOME = root
+  process.env.DSH_HOME = join(root, '.dsh')
+  return () => {
+    for (const [name, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[name]
+      else process.env[name] = value
+    }
+  }
+}
+
 test('a directory with a .git entry is a repository, without it not', async () => {
   const root = mkdtempSync(join(tmpdir(), 'wsm-git-'))
   try {
@@ -76,6 +89,19 @@ test('a worktree pointer file (a .git file, not a folder) still marks the worksp
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
+})
+
+test('a group directory resolves against its Workspace, home, or itself', () => {
+  const root = join(tmpdir(), 'wsm-group-directory')
+  assert.equal(resolveGroupDirectory('./nested/repo', root, '/home/test'), join(root, 'nested', 'repo'))
+  assert.equal(resolveGroupDirectory('.', root, '/home/test'), root,
+    'an explicit dot probes the Workspace root; an empty directory probes nothing')
+  assert.equal(resolveGroupDirectory('~/repo', root, join(tmpdir(), 'wsm-group-home')), join(tmpdir(), 'wsm-group-home', 'repo'))
+  assert.equal(resolveGroupDirectory(root, '/elsewhere'), root)
+  assert.equal(resolveGroupDirectory('', root), undefined)
+  assert.equal(resolveGroupDirectory('   ', root), undefined)
+  assert.equal(resolveGroupDirectory('./nested', undefined), undefined,
+    'a relative directory without a known Workspace is not guessed')
 })
 
 test('the probe keeps a fresh answer for the TTL and re-probes only stale entries', async () => {
@@ -109,12 +135,84 @@ test('gitWorkspaces answers only ids whose directory roots a repository', async 
       workspaceIds: ['ws-git', 'ws-plain', 'ws-nopath', 'ws-relative', 'ws-unknown'],
     })
     assert.equal(answer.status, 200)
-    assert.deepEqual(answer.body.value.git, ['ws-git'],
+  assert.deepEqual(answer.body.value.git, ['ws-git'],
       'only the directory with a .git entry is reported')
+    assert.deepEqual(answer.body.value.groups, { git: [], dirty: [], unpushed: [] },
+      'a request without group ids has an empty group answer')
     const empty = await post(route(), { op: 'gitWorkspaces', workspaceIds: [] })
     assert.deepEqual(empty.body.value.git, [], 'an empty request answers an empty list')
     dispose()
   } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('gitWorkspaces recognizes independent group repositories without inheriting a parent repo', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'wsm-git-group-'))
+  const restoreHome = localHome(join(root, 'home'))
+  try {
+    const repo = join(root, 'repo')
+    const outside = join(root, 'outside')
+    const ordinaryChild = join(repo, 'child')
+    gitRepo(root, 'repo')
+    mkdirSync(outside)
+    mkdirSync(ordinaryChild)
+    gitRepo(ordinaryChild, 'nested-repo')
+    const { ctx, route, dispose } = fakeHost([{ id: 'ws', path: repo }])
+    apply(ctx)
+    const saved = await post(route(), { op: 'createGroup', workspaceId: 'ws', name: 'Repository', directory: '.' })
+    assert.equal(saved.body.ok, true)
+    const relativeId = saved.body.value.groups[0].id
+    const ids = {}
+    for (const [name, directory] of [
+      ['Plain', ''],
+      ['Outside', outside],
+      ['Ordinary child', ordinaryChild],
+      ['Nested repo', './child/nested-repo'],
+    ]) {
+      const created = await post(route(), { op: 'createGroup', workspaceId: 'ws', name, directory })
+      assert.equal(created.body.ok, true)
+      ids[name] = created.body.value.groups.at(-1).id
+    }
+    // This file belongs to the group repository itself, not to the plugin's
+    // private group store, and provides real `git status` evidence.
+    writeFileSync(join(repo, 'changed.txt'), 'dirty\n')
+    const answer = await post(route(), {
+      op: 'gitWorkspaces', workspaceIds: ['ws'],
+      groupIds: [relativeId, ...Object.values(ids), 'unknown'],
+    })
+    assert.equal(answer.status, 200)
+    assert.deepEqual(answer.body.value.groups.git, [relativeId, ids['Nested repo']],
+      'only a group directory with its own .git entry is marked')
+    assert.deepEqual(answer.body.value.groups.dirty, [relativeId],
+      'the group reads the same uncommitted state as a Workspace')
+    assert.deepEqual(answer.body.value.groups.unpushed, [])
+    dispose()
+  } finally {
+    restoreHome()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('a group-directory read failure does not hide Workspace git marks', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'wsm-git-fallback-'))
+  const restoreHome = localHome(join(root, 'home'))
+  try {
+    const repo = join(root, 'repo')
+    mkdirSync(join(repo, '.git'), { recursive: true })
+    // Arrange the load failure before apply, so its synchronous warm-up does
+    // not swallow it before the asynchronous first read under test.
+    mkdirSync(join(root, 'home', '.dsh', 'workspace-magic', 'groups.json'), { recursive: true })
+    const { ctx, route, warnings, dispose } = fakeHost([{ id: 'ws', path: repo }])
+    apply(ctx)
+    const answer = await post(route(), { op: 'gitWorkspaces', workspaceIds: ['ws'], groupIds: ['group'] })
+    assert.equal(answer.status, 200)
+    assert.deepEqual(answer.body.value.git, ['ws'], 'Workspace detection stays independent')
+    assert.deepEqual(answer.body.value.groups.git, [], 'only unavailable group marks degrade')
+    assert.equal(warnings.some(args => String(args[0]).includes('reading group directories')), true)
+    dispose()
+  } finally {
+    restoreHome()
     rmSync(root, { recursive: true, force: true })
   }
 })
@@ -256,17 +354,23 @@ test('the badge label names the dirty and unpushed reasons, defaulting to the pl
   assert.equal(gitBadgeLabel({ dirty: true, unpushed: false }, t), 'topic.workspaceGitDirty')
   assert.equal(gitBadgeLabel({ dirty: false, unpushed: true }, t), 'topic.workspaceGitUnpushed')
   assert.equal(gitBadgeLabel({ dirty: true, unpushed: true }, t), 'topic.workspaceGitDirtyUnpushed')
+  assert.equal(gitBadgeLabel({ dirty: false, unpushed: false }, t, 'group'), 'topic.groupGit')
+  assert.equal(gitBadgeLabel({ dirty: true, unpushed: false }, t, 'group'), 'topic.groupGitDirty')
+  assert.equal(gitBadgeLabel({ dirty: false, unpushed: true }, t, 'group'), 'topic.groupGitUnpushed')
+  assert.equal(gitBadgeLabel({ dirty: true, unpushed: true }, t, 'group'), 'topic.groupGitDirtyUnpushed')
 })
 
 test('the browser bundle polls the git answer and colors the branch badge by state', () => {
   const client = readFileSync(new URL('../src/client.js', import.meta.url), 'utf8')
   // The view polls its own dedicated operation at its own slower cadence.
-  assert.match(client, /call\('gitWorkspaces', \{ workspaceIds \}\)/,
-    'the view asks the Host which Workspaces root a repository')
+  assert.match(client, /call\('gitWorkspaces', \{ workspaceIds, groupIds \}\)/,
+    'one poll asks for both Workspace and configured group repositories')
+  assert.match(client, /\.filter\(group => typeof group\.directory === 'string' && group\.directory\.trim\(\) !== ''\)/,
+    'groups without a configured directory are not probed')
   assert.match(client, /GIT_PROBE_POLL_MS = 30_000/, 'the git poll runs on its own slower cadence')
   assert.match(client, /setInterval\(\(\) => \{ void refreshGitWorkspaces\(\) \}, GIT_PROBE_POLL_MS\)/,
     'the poll is a real interval, like the activity poll')
-  assert.match(client, /const \[gitWorkspaces, setGitWorkspaces\] = useState\(\(\) => \(\{ git: new Set\(\), dirty: new Set\(\), unpushed: new Set\(\) \}\)\)/,
+  assert.match(client, /const \[gitWorkspaces, setGitWorkspaces\] = useState\(\(\) => \(\{ git: new Set\(\), dirty: new Set\(\), unpushed: new Set\(\),\s*groups: \{ git: new Set\(\), dirty: new Set\(\), unpushed: new Set\(\) \} \}\)\)/,
     'the git marks are view state: repository, dirty, unpushed')
   assert.match(client, /gitState: gitWorkspaces\.git\.has\(id\)/,
     'each Workspace row reads its own mark')
@@ -274,6 +378,22 @@ test('the browser bundle polls the git answer and colors the branch badge by sta
     'the row reads the dirty flag for its Workspace')
   assert.match(client, /unpushed: gitWorkspaces\.unpushed\.has\(id\)/,
     'the row reads the unpushed flag for its Workspace')
+  assert.match(client, /gitState: gitWorkspaces\.groups\.git\.has\(group\.id\)/,
+    'a group reads its own repository mark, not its Workspace mark')
+  assert.match(client, /label: gitBadgeLabel\(state, t, 'group'\)/,
+    'the group badge describes the directory rather than the Workspace')
+  assert.match(client, /function TopicGroupRow\([\s\S]*?gitState === undefined[\s\S]*?className: 'wsm-topicGitBadge'/,
+    'a repository group row renders the shared trailing Git badge')
+  assert.match(client, /\.wsm-topicGroupRow\[data-current='true'\] \.wsm-topicGitBadge svg\{color:var\(--dsw-alias-state-business-primary\)\}/,
+    'a clean current group repository is blue')
+  assert.match(client, /\.wsm-topicGroupRow\[data-current='true'\] \.wsm-topicGitBadge\[data-git-warn='true'\] svg\{color:var\(--dsw-alias-state-warn-primary\)\}/,
+    'a warning stays yellow on a current group')
+  assert.match(client, /\.wsm-topicGroupRow:hover \.wsm-topicGitBadge\{display:none\}/,
+    'the group badge yields to its hover actions')
+  for (const key of ['groupGit', 'groupGitDirty', 'groupGitUnpushed', 'groupGitDirtyUnpushed']) {
+    assert.equal((client.match(new RegExp(`'topic\\.${key}': '`, 'g')) ?? []).length, 2,
+      `both dictionaries name ${key}`)
+  }
   // The badge is a standard trailing flex item at the far right of the row,
   // after the action strip — not a corner satellite inside the folder cell.
   assert.match(client, /className: 'wsm-topicGitBadge'/,
@@ -291,8 +411,8 @@ test('the browser bundle polls the git answer and colors the branch badge by sta
   // Yellow is the warning state; blue is the clean state.
   assert.match(client, /'data-git-warn': gitState\.clean \? undefined : 'true'/,
     'a dirty or unpushed repository carries the warning flag')
-  assert.match(client, /\.wsm-topicGitBadge\[data-git-warn='true'\] svg,\s*\.wsm-topicWorkspaceRow\[data-current='true'\] \.wsm-topicGitBadge\[data-git-warn='true'\] svg\{color:var\(--dsw-alias-state-warn-primary\)\}/,
-    'the warning flag paints the glyph yellow, active or not')
+  assert.match(client, /\.wsm-topicGitBadge\[data-git-warn='true'\] svg,\s*\.wsm-topicWorkspaceRow\[data-current='true'\] \.wsm-topicGitBadge\[data-git-warn='true'\] svg,\s*\.wsm-topicGroupRow\[data-current='true'\] \.wsm-topicGitBadge\[data-git-warn='true'\] svg\{color:var\(--dsw-alias-state-warn-primary\)\}/,
+    'the warning flag paints both row kinds yellow, active or not')
   assert.match(client, /\.wsm-topicGitBadge svg\{[^}]*color:var\(--dsw-alias-label-tertiary\)/,
     'the clean state rests gray when its Workspace row is not current')
   assert.match(client, /\.wsm-topicWorkspaceRow\[data-current='true'\] \.wsm-topicGitBadge svg\{color:var\(--dsw-alias-state-business-primary\)\}/,
