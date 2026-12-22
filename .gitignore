@@ -27,6 +27,13 @@ pnpm-debug.log*
 # Plugin runtime data kept under $DSH_HOME
 workspace-magic/
 
+# Python (scripts use .py build/release helpers)
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
 # Local plugin packaging and atomic-write leftovers
 *.tgz
 *.tmp

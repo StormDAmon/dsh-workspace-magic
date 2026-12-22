@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""发布 npm 包：预检 → 检查登录 → 检查远端版本 → 必要时递增小版本号 → 发布 → 核验
+"""发布 npm 包：预检 → 检查登录 → 检查远端版本 → 必要时递增小版本号 → 发布
 
 用法：
   python scripts/发布npm.py               正式发布（latest）
@@ -23,7 +23,6 @@ import re
 import shutil
 import subprocess
 import sys
-import time
 
 # 切到包根目录，与原 bash 脚本 `cd "$(dirname "$0")/.."` 一致
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -365,25 +364,7 @@ def main(argv: list[str]) -> int:
         fail(f"npm 发布失败（退出码 {publish_status}）。若是验证超时，重新运行并用 --otp <验证码> 传入。")
     info(f"发布成功：{pkg_name}@{next_version}")
 
-    # 6. 核验：刚发布的版本在 registry 上可能要几分钟才完全可见（新包名尤其如此）。
-    #    这一步只确认 registry 已登记该版本且 tarball 地址存在，供上架市场前自查。
-    info("核验 registry …")
-    tarball_url = ""
-    for attempt in range(1, 7):
-        tarball_url = _last_line(_npm(["view", f"{pkg_name}@{next_version}", "dist.tarball"], capture=True).stdout)
-        if tarball_url.startswith("https://"):
-            break
-        info(f"registry 尚未显示 {next_version}，等待 10 秒后重试（{attempt}/6）…")
-        time.sleep(10)
-    if not tarball_url.startswith("https://"):
-        warn(f"registry 暂未查到 {pkg_name}@{next_version}。新版本通常几分钟内可见，稍后可手动确认：")
-        warn(f"  npm view {pkg_name}@{next_version} dist.tarball --registry {REGISTRY or 'https://registry.npmjs.org'}")
-    else:
-        info(f"registry 已登记 {next_version}：{tarball_url}")
-        # 国内镜像可能还停在旧的 latest；提醒一下，并给出让它同步的命令
-        info("国内镜像同步可能滞后。上架市场前，可在干净 profile 里实际安装验证：")
-        info(f"  dsh plugin --profile <name> add {pkg_name}@{next_version}")
-
+    # 发布成功即结束，不再等待/轮询 registry 核验
     info("提示：dsh plugin add 在版本发布不满 24 小时内可能选不到它，")
     info(f"      自测请写明版本：dsh plugin add {pkg_name}@{next_version}")
     return 0
