@@ -121,6 +121,8 @@ window.__ModuleLoader__.load({
     const SESSION_GROUP_DRAG_TYPE = 'application/x-dsh-workspace-magic-session'
     /** Drag data type for a group row dragged to reorder or re-nest inside the topic view. */
     const GROUP_DRAG_TYPE = 'application/x-dsh-workspace-magic-group'
+    /** Drag data type for a Workspace row dragged to reorder siblings inside the topic view. */
+    const WORKSPACE_DRAG_TYPE = 'application/x-dsh-workspace-magic-workspace'
     /** Action id of the Workspace menu's project-persistence row. */
     const PERSIST_ROW_ID = 'persist-project'
     /** How many times a 404 is retried before it means "no group endpoint". */
@@ -717,6 +719,9 @@ window.__ModuleLoader__.load({
 @media (hover:hover){.wsm-topicWorkspaceRow:hover{background:var(--dsw-alias-interactive-bg-hover)}}
 .wsm-topicWorkspaceRow.wsm-menuOpen{background:var(--dsw-alias-interactive-bg-hover)}
 .wsm-topicWorkspaceRow[data-drop-active='true']{background:var(--dsw-alias-interactive-bg-hover);box-shadow:inset 0 0 0 1px var(--dsw-alias-state-business-primary)}
+.wsm-topicWorkspaceRow[data-drop-position='before']{box-shadow:inset 0 2px 0 0 var(--dsw-alias-state-business-primary)}
+.wsm-topicWorkspaceRow[data-drop-position='after']{box-shadow:inset 0 -2px 0 0 var(--dsw-alias-state-business-primary)}
+.wsm-topicWorkspaceRow[data-dragging='true']{opacity:.45}
 /* Workspace row: like the shipped rows the folder glyph swaps to the expand
    triangle on hover, the action strip (ellipsis menu, New Session) appears on
    hover, and an open row menu pins both. The triangle turns with the shipped
@@ -4744,6 +4749,42 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
     }
 
     /**
+     * Where a Workspace row drop lands, from the pointer's vertical offset
+     * inside the row: the top half inserts before the row, the bottom half
+     * after it.
+     * @param {number} offsetY - pointer offset from the row's top edge.
+     * @param {number} height - row height.
+     * @returns {'before'|'after'} the drop spot.
+     */
+    function workspaceDropPosition(offsetY, height) {
+      if (!(height > 0)) return 'after'
+      return offsetY < height / 2 ? 'before' : 'after'
+    }
+
+    /**
+     * Resolve the Host `insertBefore` anchor for a dragged Workspace among
+     * its siblings. `before` inserts before the target; `after` inserts
+     * before the target's next sibling (or appends when there is none).
+     * Returns null when the gesture would leave the order unchanged.
+     * @param {string[]} siblingIds - sibling Workspace ids in display order.
+     * @param {string} draggedId - Workspace being dragged.
+     * @param {string} targetId - Workspace row under the pointer.
+     * @param {'before'|'after'} position - pointer band on the target row.
+     * @returns {{anchor: string|undefined}|null} the insertion anchor.
+     */
+    function workspaceReorderAnchor(siblingIds, draggedId, targetId, position) {
+      if (draggedId === targetId) return null
+      const sourceIndex = siblingIds.indexOf(draggedId)
+      const targetIndex = siblingIds.indexOf(targetId)
+      if (sourceIndex === -1 || targetIndex === -1) return null
+      const anchor = position === 'before' ? targetId : siblingIds[targetIndex + 1]
+      if (anchor === draggedId) return null
+      const anchorIndex = anchor === undefined ? siblingIds.length : siblingIds.indexOf(anchor)
+      if (anchorIndex === sourceIndex || anchorIndex === sourceIndex + 1) return null
+      return { anchor }
+    }
+
+    /**
      * Whether one keyboard event is the platform's undo chord: ⌘Z on macOS and
      * Ctrl+Z elsewhere. Nothing else (Shift/Alt, a second modifier, repeats or
      * an event someone already handled) counts, so the handler can sit in the
@@ -4982,6 +5023,7 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
       newShortcut, home, getTriggerProps, toggleMenu, useOpener, useWorkspaceAccess,
       dropActive, onDragOverTarget, onDragLeave, onDropSession,
       onDragOverGroup, onDropGroup,
+      dragging, dropPosition, onDragStart, onDragEnd, onDragOverWorkspace, onDropWorkspace,
       executions, executionsDegraded, executionsMenuOpener, onRunExecutions, gitState, t,
     }) {
       const menuOpener = useId()
@@ -4996,6 +5038,9 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
       const pinned = menuOpen === true || execMenuOpen === true
       const canCreate = typeof useWorkspaceAccess === 'function'
         ? useWorkspaceAccess(workspace.workspaceId, 'session/create')
+        : false
+      const canReorder = typeof useWorkspaceAccess === 'function'
+        ? useWorkspaceAccess(workspace.workspaceId, 'workspace/insertBefore')
         : false
       const menuTarget = {
         kind: 'workspace',
@@ -5013,8 +5058,21 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
         className: `wsm-topicWorkspaceRow${pinned ? ' wsm-menuOpen' : ''}`,
         'data-current': active ? 'true' : undefined,
         'data-drop-active': dropActive ? 'true' : undefined,
+        'data-drop-position': dropPosition,
+        'data-dragging': dragging ? 'true' : undefined,
         role: 'treeitem',
         'aria-expanded': !collapsed,
+        draggable: canReorder,
+        onDragStart: canReorder
+          ? (event) => {
+            event.stopPropagation()
+            event.dataTransfer.effectAllowed = 'move'
+            event.dataTransfer.setData(WORKSPACE_DRAG_TYPE, workspace.workspaceId)
+            event.dataTransfer.setData('text/plain', workspace.workspaceId)
+            onDragStart?.(workspace.workspaceId)
+          }
+          : undefined,
+        onDragEnd: canReorder ? () => { onDragEnd?.() } : undefined,
         onClick: onToggle,
         onDragOver: (event) => {
           if (event.dataTransfer?.types?.includes(SESSION_GROUP_DRAG_TYPE)) {
@@ -5025,6 +5083,12 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
             event.preventDefault()
             event.dataTransfer.dropEffect = 'move'
             onDragOverGroup?.()
+          } else if (event.dataTransfer?.types?.includes(WORKSPACE_DRAG_TYPE)) {
+            event.preventDefault()
+            event.stopPropagation()
+            event.dataTransfer.dropEffect = 'move'
+            const rect = event.currentTarget.getBoundingClientRect()
+            onDragOverWorkspace?.(workspaceDropPosition(event.clientY - rect.top, rect.height))
           }
         },
         onDragLeave: (event) => {
@@ -5040,6 +5104,14 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
             event.preventDefault()
             event.stopPropagation()
             onDropGroup?.(event.dataTransfer.getData(GROUP_DRAG_TYPE))
+          } else if (event.dataTransfer?.types?.includes(WORKSPACE_DRAG_TYPE)) {
+            event.preventDefault()
+            event.stopPropagation()
+            const rect = event.currentTarget.getBoundingClientRect()
+            onDropWorkspace?.(
+              event.dataTransfer.getData(WORKSPACE_DRAG_TYPE),
+              workspaceDropPosition(event.clientY - rect.top, rect.height),
+            )
           }
         },
         ...getTriggerProps(menuTarget, undefined, menuOpener),
@@ -5703,6 +5775,10 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
       const [groupDrop, setGroupDrop] = useState(undefined)
       const [groupDropWorkspaceId, setGroupDropWorkspaceId] = useState(undefined)
       const draggingGroupRef = useRef(undefined)
+      /** Workspace row being dragged, and the sibling row (with before/after) under it. */
+      const [draggingWorkspaceId, setDraggingWorkspaceId] = useState(undefined)
+      const [workspaceDrop, setWorkspaceDrop] = useState(undefined)
+      const draggingWorkspaceRef = useRef(undefined)
       const setDragging = (id) => {
         draggingSessionRef.current = id
         setDraggingSessionId(id)
@@ -5722,6 +5798,15 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
         setDraggingGroupId(undefined)
         setGroupDrop(undefined)
         setGroupDropWorkspaceId(undefined)
+      }
+      const setWorkspaceDragging = (id) => {
+        draggingWorkspaceRef.current = id
+        setDraggingWorkspaceId(id)
+      }
+      const endWorkspaceDrag = () => {
+        draggingWorkspaceRef.current = undefined
+        setDraggingWorkspaceId(undefined)
+        setWorkspaceDrop(undefined)
       }
       /**
        * Drop one group row onto another group row. `before`/`after` reorder it
@@ -5758,6 +5843,25 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
         if (dragged === undefined || dragged.workspaceId !== workspace.workspaceId) return
         if (dragged.parentId === undefined) return
         actions.openDialog({ kind: 'move', groupId: dragged.id, placement: { parentId: undefined } })
+      }
+      /**
+       * Drop one Workspace row onto a sibling Workspace row. The Host owns
+       * the durable Workspace order, so the plugin only resolves the anchor
+       * and calls its `insertBefore`; a different parent is not a valid drop.
+       */
+      const dropWorkspaceOntoWorkspace = (target, position, draggedId) => {
+        endWorkspaceDrag()
+        if (draggedId === undefined || draggedId === target.workspaceId) return
+        const dragged = workspaceItems.find(entry => entry.workspaceId === draggedId)
+        if (dragged === undefined) return
+        const parent = tree.parentOf(draggedId)
+        if (parent !== tree.parentOf(target.workspaceId)) return
+        const siblings = workspaceItems
+          .filter(entry => tree.parentOf(entry.workspaceId) === parent)
+          .map(entry => entry.workspaceId)
+        const resolved = workspaceReorderAnchor(siblings, draggedId, target.workspaceId, position)
+        if (resolved === null) return
+        actions.reorderWorkspace(draggedId, resolved.anchor)
       }
       /**
        * Move one Session into a group (or back to its Workspace's ungrouped area)
@@ -6673,6 +6777,7 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
             onDragLeave: () => {
               setDropWorkspaceId(current => (current === id ? undefined : current))
               setGroupDropWorkspaceId(current => (current === id ? undefined : current))
+              setWorkspaceDrop(current => (current?.id === id ? undefined : current))
             },
             onDropSession: (sessionId) => {
               if (sessionId === undefined || sessionId === '') return
@@ -6681,6 +6786,22 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
             onDropGroup: (groupId) => {
               if (groupId === undefined || groupId === '') return
               dropGroupIntoWorkspace(workspace, groupId)
+            },
+            dragging: draggingWorkspaceId === id,
+            dropPosition: workspaceDrop?.id === id ? workspaceDrop.position : undefined,
+            onDragStart: (workspaceId) => { setWorkspaceDragging(workspaceId) },
+            onDragEnd: endWorkspaceDrag,
+            onDragOverWorkspace: (position) => {
+              const draggedId = draggingWorkspaceRef.current
+              if (draggedId === undefined || draggedId === id) return
+              if (tree.parentOf(draggedId) !== tree.parentOf(id)) return
+              setWorkspaceDrop(current => (current?.id === id && current.position === position
+                ? current
+                : { id, position }))
+            },
+            onDropWorkspace: (workspaceId, position) => {
+              if (workspaceId === undefined || workspaceId === '') return
+              dropWorkspaceOntoWorkspace(workspace, position, workspaceId)
             },
             newShortcut: menuFacts.newShortcut,
             home,
@@ -6826,6 +6947,18 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
             index: owner.sessionIds.indexOf(sessionId),
           }
         }
+        /** Placement of one Workspace before a drag: its following sibling. */
+        const workspaceUndoSnapshot = (workspaceId) => {
+          const items = workspacesSnapshot()?.items ?? []
+          const tree = workspaceTree(items)
+          const parent = tree.parentOf(workspaceId)
+          const siblings = items
+            .filter(entry => tree.parentOf(entry.workspaceId) === parent)
+            .map(entry => entry.workspaceId)
+          const index = siblings.indexOf(workspaceId)
+          if (index === -1) return undefined
+          return { workspaceId, beforeId: siblings[index + 1] }
+        }
         /** Run the next undo. Returns true when the entry applied. */
         const undoLast = async () => {
           const entry = undoStack.pop()
@@ -6842,6 +6975,16 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
             } else if (entry.kind === 'session') {
               const { kind: _kind, ...payload } = entry
               await mutate('restoreSessionPlacement', payload)
+            } else if (entry.kind === 'workspace') {
+              const workspaces = ctx.get('workspaces')
+              if (workspaces === undefined || typeof workspaces.insertBefore !== 'function') return false
+              // The recorded following sibling may have been deleted since
+              // the drag; the Workspace still returns to its prior level,
+              // appended at the end of the sibling set instead of failing.
+              const currentItems = workspacesSnapshot()?.items ?? []
+              const anchorExists = entry.beforeId !== undefined
+                && currentItems.some(item => item.workspaceId === entry.beforeId)
+              await workspaces.insertBefore(entry.workspaceId, anchorExists ? entry.beforeId : undefined)
             } else {
               return false
             }
@@ -7425,6 +7568,14 @@ div:has(> [data-shell-bottom]) > div:has(> [data-slot='sidebar']){grid-row:1 / s
             const before = groupUndoSnapshot(id)
             await mutate('moveGroup', { id, ...placement })
             if (before !== undefined) pushUndo({ kind: 'group', ...before })
+          }),
+          /** Drag-and-drop reorders Workspaces; the Host owns the durable order. */
+          reorderWorkspace: (workspaceId, beforeWorkspaceId) => attempt(t('error.save'), async () => {
+            const workspaces = ctx.get('workspaces')
+            if (workspaces === undefined || typeof workspaces.insertBefore !== 'function') return
+            const before = workspaceUndoSnapshot(workspaceId)
+            await workspaces.insertBefore(workspaceId, beforeWorkspaceId)
+            if (before !== undefined) pushUndo({ kind: 'workspace', ...before })
           }),
           /** Drag-and-drop takes a Session from its current group into another. */
           moveSessionToGroup: (group, sessionId) => attempt(t('error.save'), async () => {
